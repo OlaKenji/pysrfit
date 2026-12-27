@@ -252,8 +252,7 @@ def _grouping_configuration(grouping_set, numbers: list[int], selected: int, per
 
     forward = members.get("fwd", members.get("forward", []))
     backward = members.get("bwd", members.get("backward", []))
-    if (len(members) == 2 and forward and backward
-            and len(forward) == len(backward)):
+    if len(members) == 2 and forward and backward:
         suggestion = {
             "fittype": 2,
             "forward": forward,

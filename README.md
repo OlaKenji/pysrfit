@@ -118,7 +118,11 @@ PySRFit also imports musrfit `ADDRUN` and `addt0` entries.
 
 Time zero accepts fractional raw-bin positions, such as `400.25`, in
 **Runs / Data**. Use one value for all selected detectors or enter individual
-values. Differences in fractional offsets are aligned by bin overlap, assuming
+values. Forward and backward groups can contain different numbers of detectors.
+For individual values, alternate forward and backward (`F1 B1 F2 B2 …`), then
+list the remaining detectors in the larger group. For example, enter
+`F1 B1 B2` for one forward and two backward detectors.
+Differences in fractional offsets are aligned by bin overlap, assuming
 uniform counts within each raw bin. The fit includes correlations between
 neighboring points from shared raw bins. Data and background limits use integer bins.
 

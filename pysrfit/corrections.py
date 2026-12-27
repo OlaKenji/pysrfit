@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .io.asymmetry import detector_group
+from .io.asymmetry import detector_group, detector_order
 from .io.base import HistogramRun
 from .models import RunConfig
 
@@ -47,8 +47,8 @@ class RunCorrectionState:
         self._indices = {"forward": detector_group(data, run.tokens("forward"))}
         if run.fittype == 2:
             self._indices["backward"] = detector_group(data, run.tokens("backward"))
-            if len(self._indices["forward"]) != len(self._indices["backward"]):
-                raise ValueError("Asymmetry detector groups must have the same size")
+            if set(self._indices["forward"]) & set(self._indices["backward"]):
+                raise ValueError("Forward and backward detector groups must not overlap")
 
         self.targets = self._make_targets()
         self.t0 = self._initial_t0(run)
@@ -71,22 +71,23 @@ class RunCorrectionState:
 
     def _make_targets(self) -> list[HistogramTarget]:
         targets = []
-        for position in range(len(self._indices["forward"])):
-            for role in self.roles:
-                index = self._indices[role][position]
-                detector = self.data.detectors[index]
-                targets.append(HistogramTarget(
-                    role=role,
-                    position=position,
-                    detector_index=index,
-                    detector_number=detector.number,
-                    label=f"{role.title()} {position + 1}: {detector.number} — {detector.name}",
-                ))
+        for role, position in detector_order(
+            len(self._indices["forward"]), len(self._indices.get("backward", [])),
+        ):
+            index = self._indices[role][position]
+            detector = self.data.detectors[index]
+            targets.append(HistogramTarget(
+                role=role,
+                position=position,
+                detector_index=index,
+                detector_number=detector.number,
+                label=f"{role.title()} {position + 1}: {detector.number} — {detector.name}",
+            ))
         return targets
 
     def _initial_t0(self, run: RunConfig) -> dict[tuple[str, int], float | None]:
         tokens = run.tokens("t0")
-        expected = len(self._indices["forward"]) * len(self.roles)
+        expected = len(self.targets)
         if len(tokens) == 1:
             configured = [float(tokens[0])] * expected
         elif len(tokens) == expected:
@@ -94,14 +95,12 @@ class RunCorrectionState:
         else:
             configured = []
         result = {}
-        for position in range(len(self._indices["forward"])):
-            for role_index, role in enumerate(self.roles):
-                if configured:
-                    value = configured[position * len(self.roles) + role_index]
-                else:
-                    detector = self.data.detectors[self._indices[role][position]]
-                    value = detector.t0_bin
-                result[(role, position)] = None if value is None else float(value)
+        for index, target in enumerate(self.targets):
+            value = (
+                configured[index] if configured
+                else self.data.detectors[target.detector_index].t0_bin
+            )
+            result[(target.role, target.position)] = None if value is None else float(value)
         return result
 
     def _initial_ranges(self, run: RunConfig, name: str) -> dict[str, list[int | None]]:
@@ -189,10 +188,9 @@ class RunCorrectionState:
     def apply_to(self, run: RunConfig) -> None:
         self.validate()
         t0_values = []
-        for position in range(len(self._indices["forward"])):
-            for role in self.roles:
-                value = self.t0[(role, position)]
-                t0_values.append(str(int(value)) if value.is_integer() else repr(value))
+        for target in self.targets:
+            value = self.t0[(target.role, target.position)]
+            t0_values.append(str(int(value)) if value.is_integer() else repr(value))
         run.options["t0"] = (
             [t0_values[0]]
             if len(set(t0_values)) == 1

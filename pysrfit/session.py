@@ -8,7 +8,7 @@ from typing import Callable, Union
 
 import numpy as np
 
-from .io.asymmetry import asymmetry_from_components, prepare_run_data
+from .io.asymmetry import asymmetry_from_components, detector_order, prepare_run_data
 from .io.base import CountSpectrum, HistogramRun, Spectrum
 from .io.loaders import load_data
 from .models import AddedRun, DEFAULT_PACKING, Parameter, Project, RunConfig, demo_project
@@ -475,9 +475,6 @@ class AnalysisSession:
             ]
             if len(named_forward) == len(named_backward) == 1:
                 forward, backward = named_forward, named_backward
-        if fittype == 2 and len(forward) != len(backward):
-            raise ValueError(
-                "Suggested asymmetry detector groups must have equal sizes")
         source = Path(path).expanduser().resolve()
         old = self.project.runs[selected] if selected < len(self.project.runs) else None
         run = RunConfig(
@@ -517,21 +514,17 @@ class AnalysisSession:
         # Writing hundreds of identical t0 values into the editable RUN field
         # makes the project needlessly unwieldy.
         if all_t0_available and len(forward) + len(backward) <= 64:
-            if backward:
-                run.options["t0"] = [
-                    str(detector.t0_bin)
-                    for pair in zip(forward, backward)
-                    for detector in pair
-                ]
-            else:
-                run.options["t0"] = [
-                    str(detector.t0_bin) for detector in forward]
+            groups = {"forward": forward, "backward": backward}
+            run.options["t0"] = [
+                str(groups[role][position].t0_bin)
+                for role, position in detector_order(len(forward), len(backward))
+            ]
         fixed_background = suggestion.get("backgr.fix")
-        if (backward and isinstance(fixed_background, (list, tuple))
+        if (forward and backward and isinstance(fixed_background, (list, tuple))
                 and len(fixed_background) >= 2):
             run.options["backgr.fix"] = [
                 str(fixed_background[0]), str(fixed_background[1])]
-        elif (backward and all(
+        elif (forward and backward and all(
                 key in detector.metadata
                 for detector in (forward[0], backward[0])
                 for key in ("background_start", "background_end"))):
@@ -546,7 +539,7 @@ class AnalysisSession:
                 "0", str(max(0, int(forward[0].t0_bin) - 100)),
                 "0", str(max(0, int(backward[0].t0_bin) - 100)),
             ]
-        if backward and None not in (
+        if forward and backward and None not in (
             forward[0].first_good_bin, forward[0].last_good_bin,
             backward[0].first_good_bin, backward[0].last_good_bin,
         ):

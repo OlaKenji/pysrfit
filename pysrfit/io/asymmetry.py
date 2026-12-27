@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import zip_longest
 import math
 import re
 
@@ -65,6 +66,15 @@ def _metadata_t0(data: HistogramRun, indices: Sequence[int]) -> list[float]:
     return [float(value) for value in result]
 
 
+def detector_order(forward_count: int, backward_count: int):
+    """Alternate forward and backward detector positions, then list any remainder."""
+    for forward, backward in zip_longest(range(forward_count), range(backward_count)):
+        if forward is not None:
+            yield "forward", forward
+        if backward is not None:
+            yield "backward", backward
+
+
 def _t0_groups(
     data: HistogramRun,
     run: RunConfig,
@@ -78,19 +88,14 @@ def _t0_groups(
         # A scalar time zero is a convenient override for detector banks whose
         # histograms share the same prompt channel.
         return [tokens[0]] * len(forward), [tokens[0]] * len(backward)
-    if not backward:
-        if len(tokens) != len(forward):
-            raise ValueError(
-                "Single-histogram t0 needs one value for all detectors or "
-                "one value per grouped detector")
-        return tokens, []
-    if len(forward) != len(backward):
-        raise ValueError("Asymmetry detector groups currently require equal sizes")
-    if len(tokens) != 2 * len(forward):
+    if len(tokens) != len(forward) + len(backward):
         raise ValueError(
-            "Asymmetry t0 needs one value for all detectors or the order "
-            "forward1 backward1 [forward2 backward2 ...]")
-    return tokens[0::2], tokens[1::2]
+            "Enter one t0 for all detectors or one per detector. For asymmetry, "
+            "alternate forward and backward, then list t0 for any remaining detectors.")
+    groups = {"forward": [], "backward": []}
+    for (role, _), value in zip(detector_order(len(forward), len(backward)), tokens):
+        groups[role].append(value)
+    return groups["forward"], groups["backward"]
 
 
 def _bin_shift(value: float) -> tuple[int, float]:
@@ -380,13 +385,15 @@ def make_asymmetry(
     backward_variance += packing**2 * variance_backward
     time = (lower - reference_t0 + (packing - 1) / 2
             + np.arange(len(packed_forward)) * packing) * data.channel_width_us
+    t0_groups = {"forward": forward_t0, "backward": backward_t0}
     metadata = {
         **data.metadata,
         "derived": "asymmetry", "fit_type": 2, "alpha": alpha, "beta": beta, "packing": packing,
         "dead_time_corrected": run.dead_time_enabled,
         "forward": [data.detectors[index].number for index in forward],
         "backward": [data.detectors[index].number for index in backward],
-        "t0": [value for pair in zip(forward_t0, backward_t0) for value in pair],
+        "t0": [t0_groups[role][position]
+               for role, position in detector_order(len(forward), len(backward))],
         "background": [background_forward, background_backward],
         "asymmetry_components": {
             "forward": corrected_forward,

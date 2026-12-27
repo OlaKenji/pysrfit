@@ -47,6 +47,7 @@ from ..core.fourier import WINDOWS as FOURIER_WINDOWS
 from ..core.fourier import fourier_transform
 from ..core.theory import evaluate_theory
 from ..core.functions import REGISTRY, CUSTOM_EXAMPLE, activate_user_code
+from ..io.asymmetry import detector_group, detector_order
 from ..io.base import CountSpectrum, HistogramRun, Spectrum
 from ..io.readers.nexus import NexusLoader
 from .batch_dialogs import (
@@ -1323,7 +1324,8 @@ class AnalysisWorkspace(QWidget):
         t0_order = (
             "For individual values, follow the order of the histogram detectors."
             if single_histogram else
-            "For individual values, alternate forward and backward in detector order (F1 B1 F2 B2 …)."
+            "For individual values, alternate forward and backward (F1 B1 F2 B2 …), "
+            "then enter the values for any remaining detectors in the larger group."
         )
         self.t0_edit.setPlaceholderText("e.g. 400.25, or one value per detector")
         self.t0_edit.setToolTip(
@@ -1538,8 +1540,21 @@ class AnalysisWorkspace(QWidget):
                 entries["beta"] = []
                 entries["background"] = []
                 run.options.pop("backgr.fix", None)
-                if previous_fit_type == 2 and len(entries["t0"]) % 2 == 0:
-                    entries["t0"] = entries["t0"][0::2]
+                if (previous_fit_type == 2 and self.raw_data is not None
+                        and len(entries["t0"]) > 1
+                        and entries["t0"] == previous_options.get("t0")
+                        and previous_options.get("forward") and previous_options.get("backward")):
+                    old_forward = detector_group(self.raw_data, previous_options["forward"])
+                    old_backward = detector_group(self.raw_data, previous_options["backward"])
+                    new_forward = detector_group(self.raw_data, entries["forward"])
+                    if len(entries["t0"]) == len(old_forward) + len(old_backward):
+                        by_detector = {
+                            (old_forward if role == "forward" else old_backward)[position]: value
+                            for (role, position), value in zip(
+                                detector_order(len(old_forward), len(old_backward)), entries["t0"])
+                        }
+                        if all(detector in by_detector for detector in new_forward):
+                            entries["t0"] = [by_detector[detector] for detector in new_forward]
                 if len(entries["data"]) >= 4:
                     entries["data"] = entries["data"][:2]
             else:

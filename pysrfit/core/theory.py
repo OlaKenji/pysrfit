@@ -68,6 +68,12 @@ def evaluate_theory(theory: str, t_us, parameters: dict[int, float],
     names = auxiliary_values(functions_text, parameters, mapping)
     terms: list[list[tuple]] = [[]]
 
+    def check_arity(spec, count: int) -> None:
+        if count == spec.arity or (spec.optional_time_shift and count == spec.arity + 1):
+            return
+        optional = " plus an optional time shift" if spec.optional_time_shift else ""
+        raise ValueError(f"{spec.name} expects {spec.arity} parameter references{optional}, got {count}")
+
     def parse_static_product(text: str, state_number: int):
         product = []
         for expression in text.split("*"):
@@ -82,10 +88,7 @@ def evaluate_theory(theory: str, t_us, parameters: dict[int, float],
             spec = REGISTRY[key]
             if spec.composite:
                 raise ValueError("Nested composite THEORY functions are not supported")
-            if len(parts) - 1 != spec.arity:
-                raise ValueError(
-                    f"{parts[0]} expects {spec.arity} parameter references, "
-                    f"got {len(parts) - 1}")
+            check_arity(spec, len(parts) - 1)
             product.append((key, parts[1:]))
         return product
 
@@ -104,9 +107,7 @@ def evaluate_theory(theory: str, t_us, parameters: dict[int, float],
         if key not in REGISTRY:
             raise ValueError(f"Unknown THEORY function '{parts[0]}'; load custom code if needed")
         spec = REGISTRY[key]
-        expected = spec.arity
-        if len(parts) - 1 != expected:
-            raise ValueError(f"{parts[0]} expects {expected} parameter references, got {len(parts)-1}")
+        check_arity(spec, len(parts) - 1)
         if spec.composite:
             if key != "twostate":
                 raise ValueError(f"Unsupported composite THEORY function '{parts[0]}'")

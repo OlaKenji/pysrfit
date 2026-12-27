@@ -439,13 +439,24 @@ def test_jparc_bad_timing_keeps_groups_but_requires_manual_timing():
     assert session.data.kind == "asymmetry"
 
 
-@pytest.mark.parametrize("relative", [
-    "isis/hifi/hifi00062999.nxs",
-    "isis/musr/MUSR00077281.nxs",
-])
-def test_legacy_hdf4_nexus_has_an_explicit_error(relative):
-    path = local_fixture(relative)
-    with pytest.raises(UnsupportedFormatError, match="Legacy HDF4 NeXus"):
+def test_legacy_hdf4_nexus_has_an_explicit_error_without_pyhdf(tmp_path, monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "pyhdf.V", None)
+    path = tmp_path / "legacy.nxs"
+    path.write_bytes(b"\x0e\x03\x13\x01")
+    with pytest.raises(UnsupportedFormatError, match=r'pip install "pysrfit\[legacy-nexus\]"'):
+        load_data(path)
+
+
+@pytest.mark.parametrize("suffix", [".mud", ".msr"])
+def test_triumf_mud_has_an_explicit_error_without_mud_py(tmp_path, monkeypatch, suffix):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "mudpy", None)
+    path = tmp_path / f"triumf{suffix}"
+    path.write_bytes(bytes.fromhex("00 00 00 00 03 00 01 01 00 00 01 02"))
+    with pytest.raises(UnsupportedFormatError, match=r'pip install "pysrfit\[triumf\]"'):
         load_data(path)
 
 

@@ -43,10 +43,11 @@ class MudLoader:
     def load(path: Path) -> HistogramRun:
         try:
             from mudpy import mdata
-        except (ImportError, OSError) as exc:
+        except (ImportError, OSError, ValueError) as exc:
             raise UnsupportedFormatError(
-                "TRIUMF MUD support requires a compatible mud-py installation; "
-                "reinstall PySRFit with 'python -m pip install --force-reinstall pysrfit'") from exc
+                "TRIUMF MUD support requires a compatible mud-py installation. "
+                'Run python -m pip install "pysrfit[triumf]" in the Python environment '
+                "that runs PySRFit, then restart the app.") from exc
 
         try:
             source = mdata(str(path))

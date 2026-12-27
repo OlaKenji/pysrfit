@@ -4,7 +4,7 @@ import pytest
 
 from pysrfit.batch import parse_run_numbers, run_sequential_fit, sequential_plan
 from pysrfit.core.fit import FitResult
-from pysrfit.models import Parameter, Project, RunConfig
+from pysrfit.models import FIT_CHI_SQUARE, FIT_POISSON, Parameter, Project, RunConfig
 from pysrfit.results import AXIS_INDEX
 
 
@@ -50,8 +50,9 @@ def test_sequential_plan_requires_saved_single_run_reference(tmp_path):
         sequential_plan(project, [])
 
 
+@pytest.mark.parametrize("fit_method", [FIT_CHI_SQUARE, FIT_POISSON])
 def test_sequential_fit_writes_every_project_chains_and_exports_table(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, fit_method):
     first = tmp_path / "run_0001.dat"
     third = tmp_path / "run_0003.dat"
     spectrum = "0 0.2 0.01\n1 0.1 0.01\n"
@@ -61,6 +62,7 @@ def test_sequential_fit_writes_every_project_chains_and_exports_table(
     project = Project(
         parameters=[Parameter(1, "asymmetry", 0.0, 0.1)],
         theory="asymmetry 1",
+        fit_method=fit_method,
         runs=[RunConfig(
             source=str(first),
             label=first.stem,
@@ -72,17 +74,21 @@ def test_sequential_fit_writes_every_project_chains_and_exports_table(
 
     def fake_fit(fitted_project, datasets):
         assert len(datasets) == 1
+        assert fitted_project.fit_method == fit_method
         start = fitted_project.parameters[0].value
         starts.append(start)
         value = start + 1.0
         return FitResult(
             values={1: value},
             errors={1: 0.05},
-            chi2=value * 10,
+            chi2=value * 10 if fit_method == FIT_CHI_SQUARE else None,
             ndf=1,
             valid=True,
-            run_chi2=[value * 10],
+            run_chi2=[value * 10] if fit_method == FIT_CHI_SQUARE else [],
             run_points=[2],
+            fit_method=fit_method,
+            deviance=value * 10 if fit_method == FIT_POISSON else None,
+            run_deviance=[value * 10] if fit_method == FIT_POISSON else [],
         )
 
     monkeypatch.setattr("pysrfit.batch.fit_global", fake_fit)
@@ -96,7 +102,11 @@ def test_sequential_fit_writes_every_project_chains_and_exports_table(
     first_project = Project.load(tmp_path / "run_0001.pysrfit")
     third_project = Project.load(tmp_path / "run_0003.pysrfit")
     assert first_project.last_fit.values == {1: 1.0}
-    assert first_project.last_fit.chi2 == 10.0
+    assert first_project.fit_method == first_project.last_fit.fit_method == fit_method
+    if fit_method == FIT_CHI_SQUARE:
+        assert first_project.last_fit.chi2 == 10.0
+    else:
+        assert first_project.last_fit.deviance == 10.0
     assert third_project.last_fit.values == {1: 2.0}
     assert summary.result_path.read_text().splitlines() == [
         "scan_index,p1_asymmetry,p1_asymmetry_err",

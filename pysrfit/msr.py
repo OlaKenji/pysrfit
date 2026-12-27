@@ -2,7 +2,7 @@
 from __future__ import annotations
 from pathlib import Path
 import re
-from .models import Parameter, Project, RunConfig
+from .models import FIT_CHI_SQUARE, FIT_POISSON, AddedRun, Parameter, Project, RunConfig
 from .parameters import format_parameter_text
 
 HEADERS = {"TITLE", "FITPARAMETER", "THEORY", "FUNCTIONS", "GLOBAL",
@@ -33,6 +33,12 @@ def _split_sections(raw: str) -> dict[str, list[str]]:
     return sections
 
 
+def _dead_time_mode(values: list[str]) -> str:
+    if len(values) != 1 or values[0].lower() not in {"no", "file", "estimate"}:
+        raise ValueError("deadtime-cor expects no, file, or estimate")
+    return values[0].lower()
+
+
 def parse_msr(text: str, *, source: str | Path | None = None) -> Project:
     sections = _split_sections(text)
     title = next((line.strip() for line in sections["PREAMBLE"] if line.strip() and not line.lstrip().startswith("#")), "Untitled")
@@ -51,8 +57,16 @@ def parse_msr(text: str, *, source: str | Path | None = None) -> Project:
             index=int(parts[0]), name=parts[1], value=float(parts[2]),
             step=float(parts[3]), pos_error=parts[4] if len(parts) > 4 else "none",
             lower=boundary(5), upper=boundary(6)))
+    global_dead_time = "no"
+    for line in sections.get("GLOBAL", []):
+        bits = _body(line).split()
+        if bits and bits[0].lower() == "deadtime-cor":
+            global_dead_time = _dead_time_mode(bits[1:])
+
     runs: list[RunConfig] = []
+    run_dead_time_modes: list[str] = []
     current: RunConfig | None = None
+    added_t0_index = 0
     for line in sections.get("RUN", []):
         bits = _body(line).split()
         if not bits:
@@ -63,10 +77,35 @@ def parse_msr(text: str, *, source: str | Path | None = None) -> Project:
                                 facility=bits[3] if len(bits) > 3 else "",
                                 format_hint=bits[4] if len(bits) > 4 else "")
             runs.append(current)
+            run_dead_time_modes.append("no")
+            added_t0_index = 0
         elif current is not None:
-            current.options[bits[0].lower()] = bits[1:]
-            if bits[0].lower() == "fittype" and len(bits) > 1:
+            key = bits[0].lower()
+            if key == "addrun":
+                if len(bits) < 2:
+                    raise ValueError("ADDRUN requires a data file")
+                current.added_runs.append(AddedRun(bits[1]))
+                continue
+            if key == "addt0":
+                if len(bits) < 2 or added_t0_index >= len(current.added_runs):
+                    raise ValueError("Each addt0 line needs a matching ADDRUN and t0 values")
+                current.added_runs[added_t0_index].t0 = bits[1:]
+                added_t0_index += 1
+                continue
+            if key == "deadtime-cor":
+                run_dead_time_modes[-1] = _dead_time_mode(bits[1:])
+                continue
+            current.options[key] = bits[1:]
+            if key == "fittype" and len(bits) > 1:
                 current.fittype = int(bits[1])
+    for run, mode in zip(runs, run_dead_time_modes):
+        # A GLOBAL file directive applies to each RUN in musrfit.
+        run.dead_time_enabled = "file" in (global_dead_time, mode)
+        if not run.dead_time_enabled and "estimate" in (global_dead_time, mode):
+            raise ValueError(
+                "deadtime-cor estimate is unsupported. Use deadtime-cor file with "
+                "a calibrated NeXus file, or import a calibration CSV in Runs / Data.")
+
     def block(name):
         return "\n".join(sections.get(name, [])[1:]).strip()
     parameter_template = "\n".join(sections.get("FITPARAMETER", [])[1:]).strip("\n")
@@ -76,6 +115,7 @@ def parse_msr(text: str, *, source: str | Path | None = None) -> Project:
         else line
         for line in parameter_template.splitlines()
     )
+    commands = {_body(line).upper() for line in sections.get("COMMANDS", [])[1:]}
     project = Project(title=title, parameters=parameters,
                       # Import without losing digits from the source. The GUI's
                       # four-digit default applies when the user formats or fits.
@@ -83,6 +123,7 @@ def parse_msr(text: str, *, source: str | Path | None = None) -> Project:
                           parameters, parameter_template, significant_digits=15),
                       theory=block("THEORY"),
                       functions_text=block("FUNCTIONS"), runs=runs,
+                      fit_method=FIT_POISSON if "MAX_LIKELIHOOD" in commands else FIT_CHI_SQUARE,
                       source_msr=text, msr_sections=sections)
     if source is not None:
         project.location = Path(source).resolve()

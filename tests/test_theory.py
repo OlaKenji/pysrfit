@@ -72,6 +72,67 @@ def test_simple_gaussian_and_bessel():
         0.7651976865579666, abs=1e-8)
 
 
+@pytest.mark.parametrize(("name", "parameters"), [
+    ("internFld", (.65, 22, .94, .13, .025)),
+    ("internBsl", (.65, 22, .94, .13, .025)),
+    ("abragam", (.4, .8)),
+    ("skewedGss", (22, .94, .37, .84)),
+    ("spinGlass", (.26, .9, .42)),
+    ("staticNKZF", (.38, .41)),
+    ("staticNKTF", (22, .94, .38, .41)),
+    ("dynamicNKZF", (.38, .41, .8)),
+    ("dynamicNKTF", (22, .94, .38, .41, .8)),
+])
+def test_imported_models_accept_optional_time_shift(name, parameters):
+    from pysrfit.msr import parse_msr
+
+    parameter_lines = "\n".join(
+        f"{i} p{i} {value} 0" for i, value in enumerate((*parameters, .12), 1))
+    model_line = f"{name} " + " ".join(str(i) for i in range(1, len(parameters) + 1))
+    project = parse_msr(
+        f"Model test\nFITPARAMETER\n{parameter_lines}\n"
+        f"THEORY\n{model_line} fun1 (parameters)\n"
+        f"FUNCTIONS\nfun1 = par{len(parameters) + 1}\n")
+    times = np.array([.2, .5, 1., 3., 12.])
+    expected = evaluate_theory(model_line, times - .12, project.parameter_values())
+    values = evaluate_theory(
+        project.theory, times, project.parameter_values(), project.functions_text)
+    np.testing.assert_allclose(values, expected, rtol=0, atol=1e-14)
+    with pytest.raises(ValueError, match="optional time shift"):
+        evaluate_theory(f"{model_line} fun1 1", times, project.parameter_values())
+
+
+def test_legacy_relaxation_models_have_finite_limits():
+    time = np.array([0., .1, 1., 5.])
+    parameters = {1: .4, 2: 0., 3: 1., 4: .5, 5: 31., 6: 1.1}
+    gaussian = np.exp(-0.5 * (parameters[1] * time)**2)
+    np.testing.assert_allclose(evaluate_theory("abragam 1 2", time, parameters), gaussian)
+    np.testing.assert_allclose(
+        evaluate_theory("spinGlass 1 4 3", time, parameters),
+        (1 + 2 * (1 - parameters[1] * time) * np.exp(-parameters[1] * time)) / 3,
+    )
+    np.testing.assert_allclose(
+        evaluate_theory("staticNKZF 1 2", time, parameters), gaussian_kt(time, parameters[1]))
+    np.testing.assert_allclose(evaluate_theory("dynamicNKTF 5 6 1 4 2", time, parameters),
+                               evaluate_theory("staticNKTF 5 6 1 4", time, parameters))
+
+
+def test_skewed_gaussian_matches_split_distribution_fourier_integral():
+    from math import sqrt, pi
+
+    times = np.array([-3.5, 0., .13, 1.5, 6., 12., 27.])
+    phase, frequency, minus, plus = 31., .83, .4, 1.2
+    nodes, weights = np.polynomial.legendre.leggauss(256)
+    offset = 5 * (nodes + 1)
+    density_weight = 5 * weights * np.exp(-.5 * offset**2)
+    carrier = np.deg2rad(phase) + 2 * pi * frequency * times
+    minus_side = np.cos(carrier[:, None] - minus * times[:, None] * offset) @ density_weight
+    plus_side = np.cos(carrier[:, None] + plus * times[:, None] * offset) @ density_weight
+    expected = (minus * minus_side + plus * plus_side) / ((minus + plus) * sqrt(pi / 2))
+    actual = evaluate_theory("skewedGss 1 2 3 4", times, {1: phase, 2: frequency, 3: minus, 4: plus})
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=2e-11)
+
+
 def test_static_gaussian_lf_kt_has_correct_limits_and_integral():
     time = np.linspace(0.0, 4.0, 81)
     delta = 0.3

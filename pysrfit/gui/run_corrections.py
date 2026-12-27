@@ -48,14 +48,14 @@ class RunCorrectionsDialog(QDialog):
         if self.state.background_editable:
             help_text = (
                 "Move the pointer over the raw histogram and press: "
-                "t = t0, d/D = data start/end, and b/B = background "
+                "t = t0 (fractional bin), d/D = data start/end, and b/B = background "
                 "start/end. Choose below whether edits affect the current "
                 "histogram/group or every selected histogram. Uppercase D and "
                 "B mean Shift+D and Shift+B.")
         else:
             help_text = (
                 "Move the pointer over the raw histogram and press: "
-                "t = t0 and d/D = data start/end. Choose below whether edits "
+                "t = t0 (fractional bin) and d/D = data start/end. Choose below whether edits "
                 "affect the current histogram/group or every selected histogram. "
                 "The constant background is fitted, "
                 "so background-range markers are not used.")
@@ -162,8 +162,9 @@ class RunCorrectionsDialog(QDialog):
 
     def _update_status(self, message=None):
         markers = self.state.marker_values(self.target_index)
-        cursor = "—" if self._cursor_channel is None else str(self._cursor_channel)
-        summary = f"Pointer: {cursor} | t0: {markers['t0']} | data: {markers['data']}"
+        cursor = "—" if self._cursor_channel is None else f"{self._cursor_channel:.3f}"
+        t0 = "—" if markers["t0"] is None else f"{markers['t0']:.3f}"
+        summary = f"Pointer: {cursor} | t0: {t0} | data: {markers['data']}"
         if self.state.background_editable:
             summary += f" | background: {markers['background']}"
         self.status_label.setText(f"{message}   {summary}" if message else summary)
@@ -171,7 +172,7 @@ class RunCorrectionsDialog(QDialog):
     def _pointer_moved(self, event):
         if event.inaxes is not self._axes or event.xdata is None:
             return
-        channel = int(round(event.xdata))
+        channel = round(event.xdata, 3)
         channel = min(max(channel, 0), self.state.data.counts.shape[1] - 1)
         if channel == self._cursor_channel:
             return
@@ -190,7 +191,8 @@ class RunCorrectionsDialog(QDialog):
         if key is None:
             return
         if event.xdata is not None and event.inaxes is self._axes:
-            self._cursor_channel = int(round(event.xdata))
+            self._cursor_channel = min(
+                max(round(event.xdata, 3), 0), self.state.data.counts.shape[1] - 1)
         if self._cursor_channel is None:
             self._update_status("Move the pointer over the histogram first.")
             return

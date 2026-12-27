@@ -8,6 +8,8 @@ from pathlib import Path
 SCHEMA_VERSION = 1
 NATIVE_PROJECT_SUFFIX = ".pysrfit"
 DEFAULT_PACKING = 20
+FIT_CHI_SQUARE = "chi2"
+FIT_POISSON = "poisson"
 
 
 def default_fourier_settings() -> dict[str, Any]:
@@ -47,6 +49,12 @@ class Parameter:
 
 
 @dataclass
+class AddedRun:
+    source: str
+    t0: list[str] = field(default_factory=list)
+
+
+@dataclass
 class RunConfig:
     source: str = ""
     label: str = ""
@@ -58,9 +66,41 @@ class RunConfig:
     options: dict[str, list[str]] = field(default_factory=dict)
     file_metadata: dict[str, Any] = field(default_factory=dict)
     user_metadata: dict[str, str] = field(default_factory=dict)
+    dead_time_enabled: bool = False
+    dead_time_table_us: dict[str, float] = field(default_factory=dict)
+    dead_time_good_frames: int | None = None
+    added_runs: list[AddedRun] = field(default_factory=list)
+    period: int | None = None
 
     def tokens(self, key: str) -> list[str]:
         return self.options.get(key.lower(), [])
+
+    def asymmetry_parameter_index(self, key: str) -> int | None:
+        """Return the fit-parameter reference for alpha or beta, if specified."""
+        tokens = self.tokens(key)
+        if self.fittype != 2 or not tokens:
+            return None
+        message = f"RUN {key} must reference a single positive integer fit parameter number"
+        try:
+            value = float(tokens[0])
+        except ValueError as exc:
+            raise ValueError(message) from exc
+        if len(tokens) != 1 or not value.is_integer() or value < 1:
+            raise ValueError(message)
+        return int(value)
+
+
+@dataclass
+class FitTrace:
+    """Observations, predictions and residuals saved at the fit minimum."""
+
+    observation_id: str
+    label: str
+    time_us: list[float]
+    residuals: list[float]
+    observed: list[float] = field(default_factory=list)
+    fitted: list[float] = field(default_factory=list)
+    data_kind: str = ""
 
 
 @dataclass
@@ -75,6 +115,10 @@ class FitRecord:
     run_chi2: list[float] = field(default_factory=list)
     run_points: list[int] = field(default_factory=list)
     message: str = ""
+    fit_method: str = FIT_CHI_SQUARE
+    deviance: float | None = None
+    run_deviance: list[float] = field(default_factory=list)
+    traces: list[FitTrace] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, obj: dict[str, Any]) -> FitRecord:
@@ -87,6 +131,10 @@ class FitRecord:
             run_chi2=[float(value) for value in obj.get("run_chi2", [])],
             run_points=[int(value) for value in obj.get("run_points", [])],
             message=str(obj.get("message", "")),
+            fit_method=obj.get("fit_method", FIT_CHI_SQUARE),
+            deviance=None if obj.get("deviance") is None else float(obj["deviance"]),
+            run_deviance=[float(value) for value in obj.get("run_deviance", [])],
+            traces=[FitTrace(**trace) for trace in obj.get("traces", [])],
         )
 
 
@@ -107,6 +155,7 @@ class Project:
     fourier: dict[str, Any] = field(default_factory=default_fourier_settings)
     last_fit: FitRecord | None = None
     schema_version: int = SCHEMA_VERSION
+    fit_method: str = FIT_CHI_SQUARE
     # Runtime only, not serialized. Enables relative file resolution.
     location: Path | None = field(default=None, repr=False, compare=False)
 
@@ -127,7 +176,11 @@ class Project:
             if k not in ("location", "parameters", "runs", "last_fit")
         }
         allowed["parameters"] = [Parameter(**p) for p in obj.get("parameters", [])]
-        allowed["runs"] = [RunConfig(**run) for run in obj.get("runs", [])]
+        allowed["runs"] = [
+            RunConfig(**{**run, "added_runs": [
+                AddedRun(**added) for added in run.get("added_runs", [])]})
+            for run in obj.get("runs", [])
+        ]
         last_fit = obj.get("last_fit")
         allowed["last_fit"] = (
             FitRecord.from_dict(last_fit) if last_fit is not None else None)

@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from collections.abc import Callable
 import numpy as np
+from .lf_numerics import integrate_static_lf, solve_coupled_renewal, solve_lf_renewal
 
 @dataclass(frozen=True)
 class FunctionSpec:
@@ -12,15 +13,18 @@ class FunctionSpec:
     description: str = ""
     custom: bool = False
     composite: bool = False
+    optional_time_shift: bool = False
 
 REGISTRY: dict[str, FunctionSpec] = {}
 
 
-def register_function(name: str, arity: int, description: str = "", *, custom: bool = False):
+def register_function(name: str, arity: int, description: str = "", *,
+                      custom: bool = False, optional_time_shift: bool = False):
     if arity < 0:
         raise ValueError("arity cannot be negative")
     def decorator(fn):
-        REGISTRY[name.lower()] = FunctionSpec(name, arity, fn, description, custom=custom)
+        REGISTRY[name.lower()] = FunctionSpec(
+            name, arity, fn, description, custom=custom, optional_time_shift=optional_time_shift)
         return fn
     return decorator
 
@@ -123,6 +127,168 @@ def tf_cos(t, phase_deg, freq_mhz):
     return np.cos(2 * np.pi * freq_mhz * np.asarray(t) + np.deg2rad(phase_deg))
 
 
+def _internal_field(t, fraction, phase, frequency, transverse, longitudinal, oscillation):
+    return (
+        fraction * oscillation(t, phase, frequency) * np.exp(-transverse * t)
+        + (1.0 - fraction) * np.exp(-longitudinal * t)
+    )
+
+
+@register_function(
+    "internFld", 5, "Internal field cosine: fraction, phase [deg], frequency [MHz], λT, λL [μs⁻¹]",
+    optional_time_shift=True,
+)
+def internal_field(t, fraction, phase, frequency, transverse, longitudinal, time_shift=0.0):
+    t = np.asarray(t, dtype=float) - time_shift
+    return _internal_field(t, fraction, phase, frequency, transverse, longitudinal, tf_cos)
+
+
+@register_function(
+    "internBsl", 5, "Internal field Bessel J₀: fraction, phase [deg], frequency [MHz], λT, λL [μs⁻¹]",
+    optional_time_shift=True,
+)
+def internal_bessel(t, fraction, phase, frequency, transverse, longitudinal, time_shift=0.0):
+    t = np.asarray(t, dtype=float) - time_shift
+    return _internal_field(t, fraction, phase, frequency, transverse, longitudinal, bessel)
+
+
+def _fluctuation_integral(t, hopping_rate):
+    """Evaluate (exp(-νt) − 1 + νt)/ν², including the zero-rate limit."""
+    z = hopping_rate * t
+    small = np.abs(z) < 1e-3
+    result = np.empty_like(t)
+    x = z[small]
+    result[small] = t[small]**2 * (0.5 + x * (-1/6 + x * (1/24 + x * (-1/120 + x / 720))))
+    x = z[~small]
+    with np.errstate(over="ignore"):
+        result[~small] = (np.expm1(-x) + x) / hopping_rate**2
+    return result
+
+
+@register_function(
+    "abragam", 2, "Abragam relaxation: Gaussian width and hopping rate [μs⁻¹]",
+    optional_time_shift=True,
+)
+def abragam(t, sigma, hopping_rate, time_shift=0.0):
+    t = np.asarray(t, dtype=float) - time_shift
+    if sigma == 0:
+        return np.ones_like(t)
+    return np.exp(-sigma**2 * _fluctuation_integral(t, hopping_rate))
+
+
+@register_function(
+    "spinGlass", 3, "Uemura spin glass: width, hopping rate [μs⁻¹], order parameter q [0–1]",
+    optional_time_shift=True,
+)
+def spin_glass(t, width, hopping_rate, order, time_shift=0.0):
+    t = np.asarray(t, dtype=float) - time_shift
+    if width == 0:
+        return np.ones_like(t)
+    static_term = order * (width * t)**2
+    if order == 1:
+        dynamic_term = np.zeros_like(t)
+    elif hopping_rate == 0:
+        dynamic_term = np.where(t == 0, 0.0, np.inf)
+    else:
+        dynamic_term = np.abs(4.0 * width**2 * (1.0 - order) * t / hopping_rate)
+    transverse = np.sqrt(dynamic_term + static_term)
+    ratio = np.divide(static_term, transverse, out=np.zeros_like(t), where=transverse != 0)
+    return (np.exp(-np.sqrt(dynamic_term)) + 2.0 * (1.0 - ratio) * np.exp(-transverse)) / 3.0
+
+
+_DAWSON_NODES, _DAWSON_WEIGHTS = np.polynomial.legendre.leggauss(48)
+_DAWSON_EXPONENT = 1.0 - ((1.0 + _DAWSON_NODES) / 2.0)**2
+
+
+def _dawson(x):
+    """Dawson's integral using bounded quadrature and a large-|x| expansion."""
+    direct = np.abs(x) <= 8.0
+    result = np.empty_like(x)
+    square = x[direct]**2
+    integral = np.zeros_like(square)
+    for exponent, weight in zip(_DAWSON_EXPONENT, _DAWSON_WEIGHTS):
+        integral += weight * np.exp(-square * exponent)
+    result[direct] = 0.5 * x[direct] * integral
+    inverse = 1.0 / x[~direct]
+    term = 0.5 * inverse
+    total = term.copy()
+    for order in range(1, 18):
+        term *= (order - 0.5) * inverse**2
+        total += term
+    result[~direct] = total
+    return result
+
+
+@register_function(
+    "skewedGss", 4, "Split Gaussian field distribution: phase [deg], frequency [MHz], σ−, σ+ [μs⁻¹]",
+    optional_time_shift=True,
+)
+def skewed_gaussian(t, phase, frequency, sigma_minus, sigma_plus, time_shift=0.0):
+    t = np.asarray(t, dtype=float) - time_shift
+    sigma_minus, sigma_plus = abs(sigma_minus), abs(sigma_plus)
+    if sigma_minus == sigma_plus:
+        return tf_cos(t, phase, frequency) * simple_gss(t, sigma_minus)
+    plus_weight = sigma_plus / (sigma_plus + sigma_minus)
+    minus_weight = 1.0 - plus_weight
+    minus = sigma_minus * t / np.sqrt(2.0)
+    plus = sigma_plus * t / np.sqrt(2.0)
+    angle = np.deg2rad(phase) + 2.0 * np.pi * frequency * t
+    even = minus_weight * np.exp(-minus**2) + plus_weight * np.exp(-plus**2)
+    # exp(-x²) erfi(x) = 2 D(x) / sqrt(pi), which also works in the tails.
+    odd = (2.0 / np.sqrt(np.pi)) * (
+        minus_weight * _dawson(minus) - plus_weight * _dawson(plus))
+    return np.cos(angle) * even + np.sin(angle) * odd
+
+
+def _distributed_width_envelope(scale, relative_width):
+    denom = 1.0 + 2.0 * relative_width**2 * scale
+    return np.exp(-scale / denom) / np.sqrt(denom)
+
+
+@register_function(
+    "staticNKZF", 2, "Noakes–Kalvius static ZF: Δ₀ [μs⁻¹], relative width Rb",
+    optional_time_shift=True,
+)
+def static_nk_zf(t, width, relative_width, time_shift=0.0):
+    t = np.asarray(t, dtype=float)
+    square = (width * (t - time_shift))**2
+    denom = 1.0 + relative_width**2 * square
+    ratio = square / denom
+    polarization = (1.0 + 2.0 * (1.0 - ratio) * np.exp(-0.5 * ratio) / denom**1.5) / 3.0
+    return np.where(t < 0, 1.0, polarization)
+
+
+@register_function(
+    "staticNKTF", 4, "Noakes–Kalvius static TF: phase [deg], frequency [MHz], Δ₀ [μs⁻¹], Rb",
+    optional_time_shift=True,
+)
+def static_nk_tf(t, phase, frequency, width, relative_width, time_shift=0.0):
+    return dynamic_nk_tf(t, phase, frequency, width, relative_width, 0.0, time_shift)
+
+
+@register_function(
+    "dynamicNKZF", 3, "Noakes–Kalvius dynamic ZF: Δ₀ [μs⁻¹], Rb, hopping rate [μs⁻¹]",
+    optional_time_shift=True,
+)
+def dynamic_nk_zf(t, width, relative_width, hopping_rate, time_shift=0.0):
+    t = np.asarray(t, dtype=float)
+    shifted = np.maximum(t, 0.0) - time_shift
+    scale = 2.0 * width**2 * _fluctuation_integral(shifted, hopping_rate)
+    return np.where(t < 0, 1.0, _distributed_width_envelope(scale, relative_width))
+
+
+@register_function(
+    "dynamicNKTF", 5, "Noakes–Kalvius dynamic TF: phase [deg], frequency [MHz], Δ₀ [μs⁻¹], Rb, hopping rate [μs⁻¹]",
+    optional_time_shift=True,
+)
+def dynamic_nk_tf(t, phase, frequency, width, relative_width, hopping_rate, time_shift=0.0):
+    t = np.asarray(t, dtype=float)
+    shifted = np.maximum(t, 0.0) - time_shift
+    scale = width**2 * _fluctuation_integral(shifted, hopping_rate)
+    polarization = _distributed_width_envelope(scale, relative_width) * tf_cos(shifted, phase, frequency)
+    return np.where(t < 0, 1.0, polarization)
+
+
 @register_function("statGssKt", 1, "Static Gaussian Kubo–Toyabe")
 def gaussian_kt(t, delta):
     q = (delta * np.asarray(t)) ** 2
@@ -139,46 +305,15 @@ def lorentzian_kt(t, damping):
     return (1.0 + 2.0 * (1.0 - at) * np.exp(-at)) / 3.0
 
 
-def _spherical_bessel_0_and_1(values):
-    values = np.asarray(values, dtype=float)
-    small = np.abs(values) < 1e-3
-    j0 = np.empty_like(values)
-    j1 = np.empty_like(values)
-    squared = values[small] ** 2
-    j0[small] = 1.0 - squared / 6.0 + squared**2 / 120.0
-    j1[small] = values[small] / 3.0 - values[small] * squared / 30.0
-    regular = ~small
-    x = values[regular]
-    j0[regular] = np.sin(x) / x
-    j1[regular] = (np.sin(x) - x * np.cos(x)) / x**2
-    return j0, j1
-
-
-def _lorentzian_lf_integral(time, frequency_mhz, damping):
-    """Numerically integrate musrfit's non-analytic Lorentzian LF term."""
-    maximum = float(np.max(time)) if len(time) else 0.0
-    if maximum <= 0.0:
-        return np.zeros_like(time)
-    omega = 2.0 * np.pi * frequency_mhz
-    step = 0.001
-    if damping <= omega and 1.0 / frequency_mhz < 20.0:
-        step = min(step, 1.0 / frequency_mhz / 20.0)
-    elif damping > omega and damping <= 10.0 and damping / omega > 10.0:
-        step = min(step, 0.00005)
-    elif damping > omega and damping > 10.0:
-        step = min(step, 1.0 / damping / 3000.0)
-    count = int(np.ceil(maximum / step)) + 1
-    if count > 1_000_000:
-        raise ValueError(
-            "Static Lorentzian LF KT requires excessive numerical resolution")
-    grid = np.arange(count, dtype=float) * step
-    j0, _j1 = _spherical_bessel_0_and_1(omega * grid)
-    prefactor = damping * (1.0 + (damping / omega) ** 2)
-    integrand = prefactor * np.exp(-damping * grid) * j0
-    integral = np.zeros_like(grid)
-    integral[1:] = np.cumsum(
-        0.5 * step * (integrand[:-1] + integrand[1:]))
-    return np.interp(time, grid, integral)
+def _bessel_j1_over_x(values):
+    """Stable spherical j1(x)/x, including its limit at zero."""
+    small = np.abs(values) < 0.1
+    result = np.empty_like(values)
+    squared = values[small]**2
+    result[small] = 1/3 + squared * (-1/30 + squared * (1/840 - squared / 45360))
+    x = values[~small]
+    result[~small] = (np.sin(x) / x - np.cos(x)) / x**2
+    return result
 
 
 @register_function(
@@ -197,46 +332,16 @@ def lorentzian_kt_lf(t, frequency_mhz, damping):
     selected = flat[positive]
     if not len(selected) or rate < 1e-15:
         return result.reshape(shape)
-    if frequency < 0.02 or rate / frequency > 159.1549:
+    if frequency == 0:
         result[positive] = lorentzian_kt(selected, rate)
         return result.reshape(shape)
     omega = 2.0 * np.pi * frequency
-    argument = omega * selected
-    j0, j1 = _spherical_bessel_0_and_1(argument)
-    exponential = np.exp(-rate * selected)
-    ratio = rate / omega
-    integral = _lorentzian_lf_integral(selected, frequency, rate)
-    result[positive] = (
-        1.0
-        - ratio * j1 * exponential
-        - ratio**2 * (j0 * exponential - 1.0)
-        - integral
-    )
+    result[positive] = 1.0 + integrate_static_lf(
+        selected, omega, rate, 40.0,
+        lambda time: 2 * rate * np.exp(-rate * time) * (
+            (1 + rate * time) * _bessel_j1_over_x(omega * time)
+            - np.sinc(omega * time / np.pi)))
     return result.reshape(shape)
-
-
-def _gaussian_lf_integral(time, frequency_mhz, delta):
-    """Numerically integrate the non-analytic term in static Gaussian LF KT."""
-    maximum = float(np.max(time)) if len(time) else 0.0
-    if maximum <= 0.0:
-        return np.zeros_like(time)
-    omega = 2.0 * np.pi * frequency_mhz
-    step = 0.001
-    if delta <= omega and 1.0 / frequency_mhz < 20.0:
-        step = min(step, 1.0 / frequency_mhz / 20.0)
-    elif delta > omega and delta <= 10.0 and delta / omega > 10.0:
-        step = min(step, 0.00005)
-    elif delta > omega and delta > 10.0:
-        step = min(step, 1.0 / delta / 3000.0)
-    count = int(np.ceil(maximum / step)) + 1
-    if count > 1_000_000:
-        raise ValueError("Static Gaussian LF KT requires excessive numerical resolution")
-    grid = np.arange(count, dtype=float) * step
-    prefactor = 2.0 * delta**4 / omega**3
-    integrand = prefactor * np.exp(-0.5 * (delta * grid) ** 2) * np.sin(omega * grid)
-    integral = np.zeros_like(grid)
-    integral[1:] = np.cumsum(0.5 * step * (integrand[:-1] + integrand[1:]))
-    return np.interp(time, grid, integral)
 
 
 @register_function(
@@ -256,38 +361,31 @@ def gaussian_kt_lf(t, frequency_mhz, delta):
     selected = flat[positive]
     if not len(selected) or width < 1e-15:
         return result.reshape(shape)
-    if frequency < 0.02 or width / frequency > 79.5775:
+    if frequency == 0:
         result[positive] = gaussian_kt(selected, width)
         return result.reshape(shape)
     omega = 2.0 * np.pi * frequency
-    integral = _gaussian_lf_integral(selected, frequency, width)
     ratio = width / omega
-    result[positive] = (
-        1.0
-        - 2.0 * ratio**2 * (
-            1.0
-            - np.exp(-0.5 * (width * selected) ** 2)
-            * np.cos(omega * selected)
-        )
-        + integral
-    )
+    if omega >= width:
+        # Avoid accumulating cancellation error in the high-field
+        # derivative integral when the decoupling signal is very small.
+        z = width * selected
+        result[positive] = (
+            1.0 - 2 * ratio**2 * (1 - np.exp(-0.5 * z**2) * np.cos(omega * selected))
+            + integrate_static_lf(
+                selected, omega, width, 12.0,
+                lambda time: 2 * width * ratio**3
+                * np.exp(-0.5 * (width * time)**2) * np.sin(omega * time)))
+        return result.reshape(shape)
+
+    def derivative(time):
+        x = omega * time
+        z = width * time
+        return (2 * width * z * np.exp(-0.5 * z**2)
+                * (z**2 * _bessel_j1_over_x(x) - np.sinc(x / np.pi)))
+
+    result[positive] = 1.0 + integrate_static_lf(selected, omega, width, 12.0, derivative)
     return result.reshape(shape)
-
-
-def _keren_gaussian_lf(time, frequency_mhz, delta, hopping_rate):
-    omega = 2.0 * np.pi * frequency_mhz
-    omega2 = omega * omega
-    hopping2 = hopping_rate * hopping_rate
-    denominator = (omega2 + hopping2) ** 2
-    gamma_t = 2.0 * delta**2 / denominator * (
-        (omega2 + hopping2) * hopping_rate * time
-        + (omega2 - hopping2) * (
-            1.0 - np.exp(-hopping_rate * time) * np.cos(omega * time)
-        )
-        - 2.0 * hopping_rate * omega
-        * np.exp(-hopping_rate * time) * np.sin(omega * time)
-    )
-    return np.exp(-gamma_t)
 
 
 @register_function(
@@ -296,98 +394,8 @@ def _keren_gaussian_lf(time, frequency_mhz, delta, hopping_rate):
     "Dynamic Gaussian LF Kubo–Toyabe: frequency [MHz], damping and hopping rate [μs⁻¹]",
 )
 def dynamic_gaussian_kt_lf(t, frequency_mhz, delta, hopping_rate):
-    """Strong-collision dynamic Gaussian LF Kubo–Toyabe.
-
-    The slow/intermediate regime uses the Volterra renewal equation with
-    trapezoidal integration.  As in musrfit, ν/Δ > 5 uses Keren's
-    fast-fluctuation approximation.
-    """
-    times = np.asarray(t, dtype=float)
-    shape = times.shape
-    flat = times.reshape(-1)
-    frequency = abs(float(frequency_mhz))
-    width = abs(float(delta))
-    hopping = abs(float(hopping_rate))
-    result = np.ones_like(flat)
-    positive = flat >= 0.0
-    selected = flat[positive]
-    if not len(selected) or width < 1e-6:
-        return result.reshape(shape)
-    if hopping < 1e-15:
-        result[positive] = gaussian_kt_lf(selected, frequency, width)
-        return result.reshape(shape)
-    if hopping / width > 5.0:
-        result[positive] = _keren_gaussian_lf(
-            selected, frequency, width, hopping)
-        return result.reshape(shape)
-
-    maximum = max(20.0, float(np.max(selected)))
-    count = int(16.0 * maximum * frequency)
-    if width > 0.1:
-        characteristic_time = np.sqrt(3.0) / width
-        count = max(count, int(25.0 * maximum / characteristic_time))
-    count = max(count, 300)
-    if count > 20_000:
-        raise ValueError("Dynamic Gaussian LF KT requires excessive numerical resolution")
-    step = maximum / count
-    grid = np.arange(count, dtype=float) * step
-    no_collision = gaussian_kt_lf(grid, frequency, width) * np.exp(-hopping * grid)
-    dynamic = np.empty_like(no_collision)
-    dynamic[0] = no_collision[0]
-    prefactor = step * hopping
-    denominator = 1.0 - 0.5 * prefactor * no_collision[0]
-    if denominator <= 0.0:
-        raise ValueError("Dynamic Gaussian LF KT integration became unstable")
-    for index in range(1, count):
-        total = no_collision[index]
-        total += 0.5 * prefactor * no_collision[index] * dynamic[0]
-        if index > 1:
-            total += prefactor * np.dot(
-                no_collision[index - 1:0:-1], dynamic[1:index])
-        dynamic[index] = total / denominator
-    result[positive] = np.interp(selected, grid, dynamic)
-    return result.reshape(shape)
-
-
-def _bmw_dynamic_lorentzian_lf(time, frequency_mhz, damping, hopping_rate):
-    """BMW parametrization used by musrfit in the fast/high-field limit."""
-    omega = 2.0 * np.pi * frequency_mhz
-    c = (1.15331, 1.64826, -0.71763, 3.0, 0.386683, -5.01876, 2.41854)
-    d = (2.44056, 2.92063, 1.69581, 0.667277)
-    omega2 = omega * omega
-    omega3 = omega2 * omega
-    omega4 = omega3 * omega
-    hopping2 = hopping_rate * hopping_rate
-    hopping3 = hopping2 * hopping_rate
-    hopping4 = hopping3 * hopping_rate
-    denominator = (
-        omega4
-        + d[0] * omega3 * hopping_rate
-        + d[1] * omega2 * hopping2
-        + d[2] * omega * hopping3
-        + d[3] * hopping4
-    )
-    if denominator <= 0.0:
-        return np.ones_like(time)
-    b1 = (
-        c[0] * omega3
-        + c[1] * omega2 * hopping_rate
-        + c[2] * omega * hopping2
-    ) / denominator
-    b2 = (
-        c[3] * omega3
-        + c[4] * omega2 * hopping_rate
-        + c[5] * omega * hopping2
-        + c[6] * hopping3
-    ) / denominator
-    j0, j1 = _spherical_bessel_0_and_1(omega * time)
-    collision = np.exp(-hopping_rate * time)
-    gamma_t = -4.0 / 3.0 * damping * (
-        b1 * (1.0 - j0 * collision)
-        + b2 * j1 * collision
-        + (1.0 - b2 * omega / 3.0 - b1 * hopping_rate) * time
-    )
-    return np.exp(gamma_t)
+    """Strong-collision dynamic Gaussian LF Kubo–Toyabe."""
+    return _dynamic_lf(t, frequency_mhz, delta, hopping_rate, gaussian_kt_lf)
 
 
 @register_function(
@@ -396,6 +404,10 @@ def _bmw_dynamic_lorentzian_lf(time, frequency_mhz, damping, hopping_rate):
 )
 def dynamic_lorentzian_kt_lf(t, frequency_mhz, damping, hopping_rate):
     """Strong-collision dynamic Lorentzian LF Kubo–Toyabe."""
+    return _dynamic_lf(t, frequency_mhz, damping, hopping_rate, lorentzian_kt_lf)
+
+
+def _dynamic_lf(t, frequency_mhz, damping, hopping_rate, static):
     times = np.asarray(t, dtype=float)
     shape = times.shape
     flat = times.reshape(-1)
@@ -407,44 +419,9 @@ def dynamic_lorentzian_kt_lf(t, frequency_mhz, damping, hopping_rate):
     selected = flat[positive]
     if not len(selected) or rate < 1e-15:
         return result.reshape(shape)
-    if hopping < 1e-15:
-        result[positive] = lorentzian_kt_lf(selected, frequency, rate)
-        return result.reshape(shape)
-
-    omega = 2.0 * np.pi * frequency
-    if hopping > 5.0 * rate or omega >= 30.0 * rate:
-        result[positive] = _bmw_dynamic_lorentzian_lf(
-            selected, frequency, rate, hopping)
-        return result.reshape(shape)
-
-    maximum = max(20.0, float(np.max(selected)))
-    count = int(16.0 * maximum * frequency)
-    if rate > 0.1:
-        characteristic_time = 2.0 / rate
-        count = max(count, int(25.0 * maximum / characteristic_time))
-    count = max(count, 300)
-    if count > 20_000:
-        raise ValueError(
-            "Dynamic Lorentzian LF KT requires excessive numerical resolution")
-    step = maximum / count
-    grid = np.arange(count, dtype=float) * step
-    no_collision = (
-        lorentzian_kt_lf(grid, frequency, rate) * np.exp(-hopping * grid)
-    )
-    dynamic = np.empty_like(no_collision)
-    dynamic[0] = no_collision[0]
-    prefactor = step * hopping
-    denominator = 1.0 - 0.5 * prefactor * no_collision[0]
-    if denominator <= 0.0:
-        raise ValueError("Dynamic Lorentzian LF KT integration became unstable")
-    for index in range(1, count):
-        total = no_collision[index]
-        total += 0.5 * prefactor * no_collision[index] * dynamic[0]
-        if index > 1:
-            total += prefactor * np.dot(
-                no_collision[index - 1:0:-1], dynamic[1:index])
-        dynamic[index] = total / denominator
-    result[positive] = np.interp(selected, grid, dynamic)
+    result[positive] = solve_lf_renewal(
+        selected, 2 * np.pi * frequency, rate, hopping,
+        lambda grid: static(grid, frequency, rate))
     return result.reshape(shape)
 
 
@@ -454,8 +431,8 @@ def two_state_collision(t, rate1, rate2, weight, static1, static2):
     ``static1`` and ``static2`` are callables which evaluate the two static
     polarization functions.  The model solves the coupled renewal equations
     directly, including asymmetric state-1 -> state-2 and state-2 -> state-1
-    rates.  This is Eq. (10) of Phys. Rev. B 112, 024309 (2025), evaluated in
-    the time domain without explicitly summing individual collision orders.
+    rates. This is Eq. (10) of Phys. Rev. B 112, 024309 (2025), discretized in
+    the time domain with FFT-accelerated causal convolutions.
     """
     times = np.asarray(t, dtype=float)
     shape = times.shape
@@ -480,70 +457,8 @@ def two_state_collision(t, rate1, rate2, weight, static1, static2):
     if maximum <= 0.0 or max(first_rate, second_rate) < 1e-15:
         return result.reshape(shape)
 
-    # Resolve the measured sampling at least twice, and use a finer default
-    # grid for packed data.  The rate-dependent limit also keeps the renewal
-    # integration accurate when collisions are fast.
-    unique_times = np.unique(selected)
-    spacings = np.diff(unique_times)
-    spacings = spacings[spacings > 1e-12]
-    measured_step = float(np.median(spacings)) if len(spacings) else maximum
-    target_step = min(0.005, 0.5 * measured_step)
-    fastest_rate = max(first_rate, second_rate)
-    if fastest_rate > 0.0:
-        target_step = min(target_step, 0.25 / fastest_rate)
-    target_step = max(target_step, np.finfo(float).eps * max(1.0, maximum))
-    count = int(np.ceil(maximum / target_step)) + 1
-    if count > 8_000:
-        raise ValueError(
-            "Two-state collision model requires more than 8000 integration "
-            "points; shorten the time range or reduce the switching rate"
-        )
-    grid = np.linspace(0.0, maximum, max(count, 2))
-    step = float(grid[1] - grid[0])
-
-    static_first = np.asarray(static1(grid), dtype=float)
-    static_second = np.asarray(static2(grid), dtype=float)
-    if static_first.shape != grid.shape or static_second.shape != grid.shape:
-        raise ValueError("Two-state static functions must preserve the time shape")
-    if not np.all(np.isfinite(static_first)) or not np.all(np.isfinite(static_second)):
-        raise ValueError("Two-state static function produced nonfinite values")
-
-    free_first = static_first * np.exp(-first_rate * grid)
-    free_second = static_second * np.exp(-second_rate * grid)
-    kernel_first = first_rate * free_first
-    kernel_second = second_rate * free_second
-    dynamic_first = np.empty_like(grid)
-    dynamic_second = np.empty_like(grid)
-    dynamic_first[0] = free_first[0]
-    dynamic_second[0] = free_second[0]
-
-    endpoint_first = 0.5 * step * kernel_first[0]
-    endpoint_second = 0.5 * step * kernel_second[0]
-    denominator = 1.0 - endpoint_first * endpoint_second
-    if abs(denominator) < 1e-12:
-        raise ValueError("Two-state collision integration became unstable")
-
-    for index in range(1, len(grid)):
-        first_rhs = free_first[index]
-        second_rhs = free_second[index]
-        first_rhs += 0.5 * step * kernel_first[index] * dynamic_second[0]
-        second_rhs += 0.5 * step * kernel_second[index] * dynamic_first[0]
-        if index > 1:
-            first_rhs += step * np.dot(
-                kernel_first[1:index], dynamic_second[index - 1:0:-1]
-            )
-            second_rhs += step * np.dot(
-                kernel_second[1:index], dynamic_first[index - 1:0:-1]
-            )
-        dynamic_first[index] = (
-            first_rhs + endpoint_first * second_rhs
-        ) / denominator
-        dynamic_second[index] = (
-            second_rhs + endpoint_second * first_rhs
-        ) / denominator
-
-    dynamic = first_weight * dynamic_first + (1.0 - first_weight) * dynamic_second
-    result[positive] = np.interp(selected, grid, dynamic)
+    result[positive] = solve_coupled_renewal(
+        selected, first_rate, second_rate, first_weight, static1, static2)
     if not np.all(np.isfinite(result)):
         raise ValueError("Two-state collision model produced nonfinite values")
     return result.reshape(shape)

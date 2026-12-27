@@ -84,7 +84,7 @@ class RunCorrectionState:
                 ))
         return targets
 
-    def _initial_t0(self, run: RunConfig) -> dict[tuple[str, int], int | None]:
+    def _initial_t0(self, run: RunConfig) -> dict[tuple[str, int], float | None]:
         tokens = run.tokens("t0")
         expected = len(self._indices["forward"]) * len(self.roles)
         if len(tokens) == 1:
@@ -101,7 +101,7 @@ class RunCorrectionState:
                 else:
                     detector = self.data.detectors[self._indices[role][position]]
                     value = detector.t0_bin
-                result[(role, position)] = None if value is None else int(round(value))
+                result[(role, position)] = None if value is None else float(value)
         return result
 
     def _initial_ranges(self, run: RunConfig, name: str) -> dict[str, list[int | None]]:
@@ -125,7 +125,7 @@ class RunCorrectionState:
     def counts(self, target_index: int) -> np.ndarray:
         return self.data.counts[self.targets[target_index].detector_index]
 
-    def marker_values(self, target_index: int) -> dict[str, int | None | list[int | None]]:
+    def marker_values(self, target_index: int) -> dict[str, float | None | list[int | None]]:
         target = self.targets[target_index]
         return {
             "t0": self.t0[(target.role, target.position)],
@@ -137,20 +137,20 @@ class RunCorrectionState:
         self,
         target_index: int,
         key: str,
-        channel: int,
+        channel: float,
         *,
         apply_all: bool = True,
     ) -> None:
         if key not in self.MARKERS:
             raise ValueError(f"Unknown correction key {key!r}")
-        channel = int(channel)
-        if not 0 <= channel < self.data.counts.shape[1]:
+        if not 0 <= channel <= self.data.counts.shape[1] - 1:
             raise ValueError(f"Channel must be between 0 and {self.data.counts.shape[1] - 1}")
         target = self.targets[target_index]
         name, endpoint = self.MARKERS[key]
         if name == "background" and not self.background_editable:
             raise ValueError("Background limits are ignored when backgr.fit is used")
         if name == "t0":
+            channel = float(channel)
             if apply_all:
                 for detector_key in self.t0:
                     self.t0[detector_key] = channel
@@ -159,9 +159,7 @@ class RunCorrectionState:
         elif name in {"data", "background"}:
             roles = self.roles if apply_all else (target.role,)
             for role in roles:
-                self.ranges[name][role][endpoint] = channel
-        else:
-            self.ranges[name][target.role][endpoint] = channel
+                self.ranges[name][role][endpoint] = int(round(channel))
 
     @staticmethod
     def _validate_pair(name: str, role: str, pair: list[int | None]) -> None:
@@ -175,6 +173,8 @@ class RunCorrectionState:
     def validate(self) -> None:
         if any(value is None for value in self.t0.values()):
             raise ValueError("Set t0 once for the selected detector groups")
+        if any(not 0 <= value <= self.data.counts.shape[1] - 1 for value in self.t0.values()):
+            raise ValueError("t0 is outside the raw histogram")
         range_names = ("data", "background") if self.background_editable else ("data",)
         for name in range_names:
             for role in self.roles:
@@ -191,7 +191,8 @@ class RunCorrectionState:
         t0_values = []
         for position in range(len(self._indices["forward"])):
             for role in self.roles:
-                t0_values.append(str(self.t0[(role, position)]))
+                value = self.t0[(role, position)]
+                t0_values.append(str(int(value)) if value.is_integer() else repr(value))
         run.options["t0"] = (
             [t0_values[0]]
             if len(set(t0_values)) == 1

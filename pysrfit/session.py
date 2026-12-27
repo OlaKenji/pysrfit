@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Union
 
@@ -11,16 +11,19 @@ import numpy as np
 from .io.asymmetry import asymmetry_from_components, prepare_run_data
 from .io.base import CountSpectrum, HistogramRun, Spectrum
 from .io.loaders import load_data
-from .models import DEFAULT_PACKING, Parameter, Project, RunConfig, demo_project
+from .models import AddedRun, DEFAULT_PACKING, Parameter, Project, RunConfig, demo_project
 
 
 PreparedData = Union[Spectrum, CountSpectrum]
-DataLoaderFunction = Callable[[Union[str, Path]], Union[Spectrum, HistogramRun]]
+DataLoaderFunction = Callable[..., Union[Spectrum, HistogramRun]]
+SourceSignature = tuple[str, int, int]
+AddedSource = tuple[AddedRun, Path, SourceSignature]
 
 _RUNTIME_METADATA_KEYS = {
-    "source", "reader", "derived", "fit_type", "alpha", "packing",
+    "source", "reader", "derived", "fit_type", "alpha", "beta", "packing",
     "forward", "backward", "t0", "background", "asymmetry_components",
     "background_per_packed_bin", "facility", "instrument", "format",
+    "adjacent_covariance",
     "suggested_run_configuration",
 }
 
@@ -69,13 +72,17 @@ class RunDataState:
     source_path: Path | None = None
     data: PreparedData | None = None
     raw_data: HistogramRun | None = None
-    source_signature: tuple[str, int, int] | None = None
+    source_signature: tuple[SourceSignature, int | None] | None = None
+    added_data: dict[Path, tuple[SourceSignature, HistogramRun]] = field(default_factory=dict)
+    added_signature: tuple[tuple[SourceSignature, tuple[str, ...]], ...] | None = None
     loading: bool = False
 
     def clear_arrays(self) -> None:
         self.data = None
         self.raw_data = None
         self.source_signature = None
+        self.added_data.clear()
+        self.added_signature = None
 
 
 class AnalysisSession:
@@ -162,7 +169,7 @@ class AnalysisSession:
         self.selected_run_index = min(self.selected_run_index, len(self._states) - 1)
 
     @staticmethod
-    def source_signature(path: Path) -> tuple[str, int, int]:
+    def source_signature(path: Path) -> SourceSignature:
         stat = path.stat()
         return str(path), stat.st_mtime_ns, stat.st_size
 
@@ -172,6 +179,7 @@ class AnalysisSession:
         *,
         persist: bool = True,
         new_run: bool = False,
+        period: int | None = None,
     ) -> Path:
         source = Path(path).expanduser().resolve()
         if not source.is_file():
@@ -187,7 +195,12 @@ class AnalysisSession:
             self.selected_run_index = 0
 
         run = self.project.runs[self.selected_run_index]
+        if run.dead_time_good_frames is not None:
+            previous_source = self._resolve_run_source(self.selected_run_index)
+            if previous_source is not None and (previous_source != source or run.period != period):
+                run.dead_time_good_frames = None
         run.source = str(source)
+        run.period = period
         if not run.label:
             run.label = source.stem
         state = self.state()
@@ -221,6 +234,9 @@ class AnalysisSession:
             reference = self.project.spectrum_path
         if not reference:
             return None
+        return self._resolve_data_reference(reference)
+
+    def _resolve_data_reference(self, reference: str) -> Path:
         base = self.project.resolve(reference)
         if base.is_file():
             return base
@@ -229,6 +245,46 @@ class AnalysisSession:
             if candidate.is_file():
                 return candidate
         return base
+
+    def _added_run_sources(self, added_runs: list[AddedRun], primary: Path) -> list[AddedSource]:
+        seen = {primary}
+        sources = []
+        for config in added_runs:
+            path = self._resolve_data_reference(config.source)
+            if path in seen:
+                raise ValueError(f"{path.name} is already included in this run sum")
+            seen.add(path)
+            if not path.is_file():
+                raise FileNotFoundError(f"Added run file not found: {path}")
+            sources.append((config, path, self.source_signature(path)))
+        return sources
+
+    def _load_added_runs(self, state: RunDataState, sources: list[AddedSource], *, force=False):
+        cache = {}
+        for _config, path, signature in sources:
+            cached = state.added_data.get(path)
+            if not force and cached is not None and cached[0] == signature:
+                cache[path] = cached
+                continue
+            try:
+                data = self._loader(path)
+            except Exception as exc:
+                raise ValueError(f"Cannot load added run {path.name}: {exc}") from exc
+            if not isinstance(data, HistogramRun):
+                raise ValueError(f"Added run {path.name} must contain raw detector histograms")
+            cache[path] = (signature, data)
+        state.added_data = cache
+
+    def _prepare_data(self, index: int, run: RunConfig) -> PreparedData:
+        state = self.state(index)
+        added = []
+        for config in run.added_runs:
+            path = self._resolve_data_reference(config.source)
+            if path not in state.added_data:
+                raise ValueError(f"Added run is not loaded: {config.source}")
+            added.append((config, state.added_data[path][1]))
+        alpha, beta = self._asymmetry_calibration(index)
+        return prepare_run_data(state.raw_data, run, alpha=alpha, beta=beta, added=added)
 
     def discover_project_data_sources(self) -> list[Path | None]:
         """Resolve configured sources without reading histogram arrays."""
@@ -261,18 +317,52 @@ class AnalysisSession:
             state.source_path = self._resolve_run_source(selected)
         if state.loading or state.source_path is None:
             return LoadOutcome(state.data is not None or state.raw_data is not None)
-        if not state.source_path.is_file():
-            raise FileNotFoundError(f"Data file not found: {state.source_path}")
-        signature = self.source_signature(state.source_path)
+        try:
+            if not state.source_path.is_file():
+                raise FileNotFoundError(f"Data file not found: {state.source_path}")
+            run = self.project.runs[selected] if selected < len(self.project.runs) else RunConfig()
+            signature = self.source_signature(state.source_path), run.period
+        except OSError:
+            state.data = None
+            raise
+        added_error = ""
+        added_signature = None
+        try:
+            sources = self._added_run_sources(run.added_runs, state.source_path)
+            added_signature = tuple((sig, tuple(config.t0)) for config, _path, sig in sources)
+        except (ValueError, OSError) as exc:
+            added_error = str(exc)
         if (not force and signature == state.source_signature
+                and added_signature is not None
+                and added_signature == state.added_signature
                 and (state.data is not None or state.raw_data is not None)):
             return LoadOutcome(False)
         reloaded = state.source_signature is not None
         state.loading = True
         try:
-            loaded = self._loader(state.source_path)
-            processing_error, added_parameters = self._accept_loaded_data(selected, loaded)
+            if not force and signature == state.source_signature and state.raw_data is not None:
+                loaded = state.raw_data
+            elif run.period is None:
+                loaded = self._loader(state.source_path)
+            else:
+                loaded = self._loader(state.source_path, period=run.period)
+            if not added_error:
+                try:
+                    self._load_added_runs(state, sources, force=force)
+                except Exception as exc:
+                    added_error = str(exc)
+                    added_signature = None
+            if added_error:
+                state.added_data.clear()
+            processing_error, added_parameters = self._accept_loaded_data(selected, loaded, added_error)
             state.source_signature = signature
+            state.added_signature = added_signature
+        except Exception:
+            state.data = None
+            state.raw_data = None
+            state.source_signature = None
+            state.added_signature = None
+            raise
         finally:
             state.loading = False
         return LoadOutcome(True, reloaded, processing_error, added_parameters)
@@ -287,6 +377,7 @@ class AnalysisSession:
         self,
         index: int,
         loaded: Spectrum | HistogramRun,
+        added_error: str = "",
     ) -> tuple[str, tuple[int, ...]]:
         state = self.state(index)
         run = self.project.runs[index]
@@ -295,13 +386,23 @@ class AnalysisSession:
             run.file_metadata = persistent_file_metadata(loaded.metadata)
             if not run.format_hint:
                 run.format_hint = str(loaded.metadata.get("reader", "spectrum"))
+            if run.added_runs:
+                state.data = None
+                return "Summing runs requires raw detector histograms", ()
+            if run.dead_time_enabled:
+                state.data = None
+                return "Dead-time correction requires raw detector histograms", ()
             return "", ()
 
         state.raw_data, state.data = loaded, None
         if not run.tokens("forward") and not run.tokens("backward"):
-            self.project.runs[index] = self.default_run_for_raw_data(
+            default = self.default_run_for_raw_data(
                 state.source_path or run.source, index=index)
-            run = self.project.runs[index]
+            default.dead_time_enabled = run.dead_time_enabled
+            default.dead_time_table_us = dict(run.dead_time_table_us)
+            default.dead_time_good_frames = run.dead_time_good_frames
+            default.added_runs = run.added_runs
+            self.project.runs[index] = run = default
         else:
             run.source = str(state.source_path or run.source)
             run.instrument = run.instrument or str(loaded.metadata.get("instrument", ""))
@@ -309,12 +410,33 @@ class AnalysisSession:
             run.format_hint = run.format_hint or str(
                 loaded.metadata.get("format", loaded.metadata.get("reader", "")))
             run.file_metadata = persistent_file_metadata(loaded.metadata)
+        if added_error:
+            return added_error, ()
         try:
             added_parameters = self.process_raw_data(index=index)
         except Exception as exc:
             state.data = None
             return str(exc), ()
         return "", added_parameters
+
+    def set_added_runs(self, added_runs: list[AddedRun]) -> tuple[int, ...]:
+        """Replace one run's sum after validating and preparing every member."""
+        state = self.state()
+        run = self.current_run
+        if run is None or state.raw_data is None or state.source_path is None:
+            raise ValueError("Load a primary raw histogram run first")
+        sources = self._added_run_sources(added_runs, state.source_path)
+        previous_runs, previous_data = run.added_runs, state.added_data
+        self._load_added_runs(state, sources)
+        run.added_runs = added_runs
+        try:
+            parameters = self.process_raw_data()
+        except Exception:
+            run.added_runs, state.added_data = previous_runs, previous_data
+            raise
+        state.added_signature = tuple((sig, tuple(config.t0)) for config, _path, sig in sources)
+        self.project.last_fit = None
+        return parameters
 
     def default_run_for_raw_data(
         self,
@@ -368,6 +490,7 @@ class AnalysisSession:
             fittype=fittype,
             file_metadata=persistent_file_metadata(data.metadata),
             user_metadata=dict(old.user_metadata) if old else {},
+            period=old.period if old else None,
         )
 
         def detector_tokens(detectors) -> list[str]:
@@ -462,7 +585,7 @@ class AnalysisSession:
         packing = int(suggestion.get("packing", DEFAULT_PACKING))
         run.options["packing"] = [str(max(1, packing))]
         if old:
-            for key in ("map", "alpha", "fit"):
+            for key in ("map", "alpha", "beta", "fit"):
                 if old.tokens(key):
                     run.options[key] = list(old.tokens(key))
         return run
@@ -472,18 +595,8 @@ class AnalysisSession:
         run = self.project.runs[index]
         if run.fittype != 2:
             return None
-        tokens = run.tokens("alpha")
-        if tokens:
-            try:
-                numeric_index = float(tokens[0])
-            except ValueError as exc:
-                raise ValueError(
-                    "alpha must reference an existing fit parameter") from exc
-            if (not np.isfinite(numeric_index) or not numeric_index.is_integer()
-                    or numeric_index < 1):
-                raise ValueError(
-                    "alpha must reference a positive integer fit parameter number")
-            parameter_index = int(numeric_index)
+        parameter_index = run.asymmetry_parameter_index("alpha")
+        if parameter_index is not None:
             if any(parameter.index == parameter_index
                    for parameter in self.project.parameters):
                 return None
@@ -517,33 +630,28 @@ class AnalysisSession:
 
     def alpha_parameter(self, index: int) -> Parameter | None:
         """Return the parameter referenced by a type-2 RUN's alpha setting."""
-        run = self.project.runs[index]
-        tokens = run.tokens("alpha")
-        if run.fittype != 2 or not tokens:
+        return self.asymmetry_parameter(index, "alpha")
+
+    def asymmetry_parameter(self, index: int, key: str) -> Parameter | None:
+        parameter_index = self.project.runs[index].asymmetry_parameter_index(key)
+        if parameter_index is None:
             return None
-        try:
-            numeric_index = float(tokens[0])
-        except ValueError as exc:
-            raise ValueError("alpha must reference an existing fit parameter") from exc
-        if not np.isfinite(numeric_index) or not numeric_index.is_integer():
-            raise ValueError("alpha must reference an integer fit parameter number")
-        parameter_index = int(numeric_index)
         parameter = next(
             (item for item in self.project.parameters if item.index == parameter_index),
             None,
         )
         if parameter is None:
             raise ValueError(
-                f"alpha references missing fit parameter {parameter_index}")
+                f"{key} references missing fit parameter {parameter_index}")
         return parameter
 
-    def refresh_parameter_dependent_data(self) -> int:
-        """Refresh cached spectra whose measured values depend on parameters.
+    def _asymmetry_calibration(self, index: int) -> tuple[float, float]:
+        alpha = self.asymmetry_parameter(index, "alpha")
+        beta = self.asymmetry_parameter(index, "beta")
+        return alpha.value if alpha is not None else 1.0, beta.value if beta is not None else 1.0
 
-        Alpha changes only require recombining the already prepared forward and
-        backward detector components.  This is both faster and less error-prone
-        than rebuilding detector groups, backgrounds, t0 alignment and packing.
-        """
+    def refresh_parameter_dependent_data(self) -> int:
+        """Refresh calibrated asymmetry from cached detector components."""
         refreshed = 0
         for index, run in enumerate(self.project.runs):
             data = self.state(index).data
@@ -551,13 +659,13 @@ class AnalysisSession:
                 continue
             if "asymmetry_components" not in data.metadata:
                 continue
-            parameter = self.alpha_parameter(index)
-            if parameter is None:
+            alpha, beta = self._asymmetry_calibration(index)
+            if alpha == data.metadata.get("alpha", 1.0) and beta == data.metadata.get("beta", 1.0):
                 continue
-            asymmetry, error = asymmetry_from_components(data, parameter.value)
+            asymmetry, error = asymmetry_from_components(data, alpha, beta)
             data.asymmetry = asymmetry
             data.error = error
-            data.metadata["alpha"] = parameter.value
+            data.metadata.update(alpha=alpha, beta=beta)
             refreshed += 1
         return refreshed
 
@@ -629,11 +737,7 @@ class AnalysisSession:
             added_alpha = self.ensure_alpha_parameter(selected)
             if added_alpha is not None:
                 added_parameters.append(added_alpha)
-            alpha = 1.0
-            parameter = self.alpha_parameter(selected)
-            if parameter is not None:
-                alpha = parameter.value
-            state.data = prepare_run_data(state.raw_data, run, alpha=alpha)
+            state.data = self._prepare_data(selected, run)
             added_parameters.extend(self.ensure_histogram_parameters(selected))
             return tuple(added_parameters)
         except Exception:
@@ -670,11 +774,7 @@ class AnalysisSession:
 
         run = copy.deepcopy(self.project.runs[selected])
         run.options["packing"] = [str(view_packing)]
-        alpha = 1.0
-        parameter = self.alpha_parameter(selected)
-        if parameter is not None:
-            alpha = parameter.value
-        return prepare_run_data(state.raw_data, run, alpha=alpha)
+        return self._prepare_data(selected, run)
 
     def prepared_runs(
         self,

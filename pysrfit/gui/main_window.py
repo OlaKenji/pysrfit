@@ -11,14 +11,15 @@ from PyQt5.QtWidgets import (QMainWindow, QWidget, QSplitter, QVBoxLayout, QHBox
     QFileDialog, QMessageBox, QComboBox, QCheckBox, QGroupBox,
     QDoubleSpinBox, QFormLayout, QLineEdit, QSpinBox, QTableWidget,
     QTableWidgetItem, QHeaderView, QAbstractItemView, QProgressDialog,
-    QScrollArea, QFrame, QSizePolicy)
+    QScrollArea, QFrame, QSizePolicy, QGridLayout, QInputDialog)
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT
 from matplotlib.figure import Figure
 
 from ..models import (
     DEFAULT_PACKING,
-    FitRecord,
+    FIT_CHI_SQUARE,
+    FIT_POISSON,
     Project,
     RunConfig,
     default_fourier_settings,
@@ -36,6 +37,7 @@ from ..run_numbers import (
     path_for_run_number,
 )
 from ..batch import sequential_existing_outputs, sequential_plan
+from ..comparison import compare_fits
 from ..results import collect_project_results, write_results_table
 from ..session import AnalysisSession
 from ..core.fit import evaluate_data_model, fit_global
@@ -46,12 +48,16 @@ from ..core.fourier import fourier_transform
 from ..core.theory import evaluate_theory
 from ..core.functions import REGISTRY, CUSTOM_EXAMPLE, activate_user_code
 from ..io.base import CountSpectrum, HistogramRun, Spectrum
+from ..io.readers.nexus import NexusLoader
 from .batch_dialogs import (
     CollectionOptionsDialog,
     SequentialFitDialog,
     SequentialFitWorker,
 )
 from .run_corrections import RunCorrectionsDialog
+from .dead_time_dialog import DeadTimeDialog
+from .sum_runs_dialog import SumRunsDialog
+from .compare_fits import CompareFitsDialog
 
 
 DATA_MARKERS = ("o", "s", "^", "D", "v", "P", "X", "<", ">", "h")
@@ -109,6 +115,7 @@ class MainWindow(QMainWindow):
             analysis_menu, "Apply parameters",
             lambda: self._call("apply_parameters"), "Ctrl+R")
         self._action(analysis_menu, "Fit", lambda: self._call("fit"), "Ctrl+F")
+        self._action(analysis_menu, "Compare fits…", self.compare_fits_dialog)
 
         toolbar = QToolBar("Analysis tabs")
         self.addToolBar(toolbar)
@@ -116,6 +123,7 @@ class MainWindow(QMainWindow):
             ("New analysis", self.add_analysis),
             ("Open project", self.open_dialog),
             ("Collect results", self.collect_results_dialog),
+            ("Compare fits", self.compare_fits_dialog),
         ]:
             button = QPushButton(text)
             button.clicked.connect(callback)
@@ -155,12 +163,15 @@ class MainWindow(QMainWindow):
         sources = list(data_paths or ([] if data_path is None else [data_path]))
         if sources:
             try:
-                for position, data_source in enumerate(sources):
+                for data_source in sources:
                     source = Path(data_source).expanduser().resolve()
-                    if position == 0:
-                        analysis.project.title = source.stem
-                    analysis._attach_data_source(source, new_run=position > 0)
-                    analysis._ensure_data_loaded()
+                    periods = analysis._choose_data_periods(source, allow_all=True)
+                    for period in periods:
+                        if not analysis.project.runs:
+                            analysis.project.title = source.stem
+                        analysis._attach_data_source(
+                            source, new_run=bool(analysis.project.runs), period=period)
+                        analysis._ensure_data_loaded()
                 analysis.redraw()
                 analysis.title_changed.emit()
             except Exception as exc:
@@ -174,6 +185,18 @@ class MainWindow(QMainWindow):
             "Projects and musrfit (*.pysrfit *.msr);;All files (*)")
         if file:
             self.add_analysis(path=file)
+
+    def compare_fits_dialog(self):
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Select fitted PySRFit projects to compare", "", "PySRFit projects (*.pysrfit)")
+        if not files:
+            return
+        try:
+            method, fits = compare_fits(files)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Cannot compare fits", str(exc))
+            return
+        CompareFitsDialog(method, fits, self).exec_()
 
     def collect_results_dialog(self):
         files, _ = QFileDialog.getOpenFileNames(
@@ -328,6 +351,13 @@ class AnalysisWorkspace(QWidget):
             toolbar.addWidget(b)
             if text.startswith("Sequential"):
                 self.sequential_fit_button = b
+        self.fit_method_combo = QComboBox()
+        self.fit_method_combo.addItem("Chi-square (χ²)", FIT_CHI_SQUARE)
+        self.fit_method_combo.addItem("Poisson maximum likelihood", FIT_POISSON)
+        self.fit_method_combo.setToolTip(
+            "Fit method for all runs in this project. Poisson maximum likelihood uses "
+            "single-histogram counts with whole-bin alignment and dead-time correction off.")
+        toolbar.addWidget(self.fit_method_combo)
         toolbar.addSeparator()
         self.mode = QComboBox()
         self.mode.addItems(["Time spectrum", "Fourier"])
@@ -464,17 +494,18 @@ class AnalysisWorkspace(QWidget):
         layout.addLayout(run_row)
 
         label_row = QHBoxLayout()
-        label_row.addWidget(QLabel("Run label:"))
+        label_row.addWidget(QLabel("Run label"))
         self.run_label_edit = QLineEdit()
         self.run_label_edit.editingFinished.connect(self._run_label_changed)
         label_row.addWidget(self.run_label_edit, 1)
         layout.addLayout(label_row)
 
         run_number_row = QHBoxLayout()
-        run_number_row.addWidget(QLabel("Run number:"))
+        run_number_row.addWidget(QLabel("Run number"))
         self.run_number_edit = QLineEdit()
         self.run_number_edit.setValidator(QIntValidator(0, 999999999, self))
-        self.run_number_edit.setPlaceholderText("not detected")
+        self.run_number_edit.setPlaceholderText("e.g. 3092")
+        self.run_number_edit.setToolTip("Enter a run number and select Load run to find a matching data file.")
         self.run_number_edit.setMaximumWidth(130)
         self.run_number_edit.returnPressed.connect(self.load_run_number)
         self.run_number_edit.textChanged.connect(self._run_number_text_changed)
@@ -503,6 +534,15 @@ class AnalysisWorkspace(QWidget):
         copy_settings.clicked.connect(self.copy_selected_settings_to_all)
         run_buttons.addWidget(copy_settings)
         layout.addLayout(run_buttons)
+        self.sum_runs_button = QPushButton("Sum runs…")
+        self.sum_runs_button.setToolTip("Combine compatible raw data files into the selected run.")
+        self.sum_runs_button.clicked.connect(self.edit_sum_runs)
+        sum_row = QHBoxLayout()
+        sum_row.addWidget(self.sum_runs_button)
+        sum_hint = QLabel("Combine raw files into one dataset for the selected run.")
+        sum_hint.setWordWrap(True)
+        sum_row.addWidget(sum_hint, 1)
+        layout.addLayout(sum_row)
 
         self.data_label = QPlainTextEdit()
         self.data_label.setReadOnly(True)
@@ -512,37 +552,40 @@ class AnalysisWorkspace(QWidget):
         layout.addWidget(self.data_label)
 
         plot_range = QGroupBox("Plot range")
-        plot_range_layout = QHBoxLayout(plot_range)
-        plot_range_layout.addWidget(QLabel("Time (μs):"))
+        plot_range_layout = QGridLayout(plot_range)
+        plot_range_layout.addWidget(QLabel("Time (μs, min–max)"), 0, 0)
         self.tmin = QDoubleSpinBox()
         self.tmax = QDoubleSpinBox()
-        for w in (self.tmin, self.tmax):
+        for column, w in enumerate((self.tmin, self.tmax), start=1):
             w.setRange(-1000, 100000)
             w.setDecimals(4)
-            plot_range_layout.addWidget(w)
+            plot_range_layout.addWidget(w, 0, column)
+        self.tmin.setToolTip("Minimum plot time in μs")
+        self.tmax.setToolTip("Maximum plot time in μs")
         self.tmin.editingFinished.connect(self.redraw)
         self.tmax.editingFinished.connect(self.redraw)
 
-        plot_range_layout.addSpacing(8)
-        plot_range_layout.addWidget(QLabel("Y:"))
+        plot_range_layout.addWidget(QLabel("Y (min–max)"), 1, 0)
         self.ymin = QDoubleSpinBox()
         self.ymax = QDoubleSpinBox()
-        for widget in (self.ymin, self.ymax):
+        for column, widget in enumerate((self.ymin, self.ymax), start=1):
             widget.setRange(-1e12, 1e12)
             widget.setDecimals(6)
             widget.editingFinished.connect(self.redraw)
-            plot_range_layout.addWidget(widget)
+            plot_range_layout.addWidget(widget, 1, column)
+        self.ymin.setToolTip("Minimum plotted signal")
+        self.ymax.setToolTip("Maximum plotted signal")
         self.y_auto_check = QCheckBox("Auto")
+        self.y_auto_check.setToolTip("Choose the Y limits from the plotted data.")
         self.y_auto_check.toggled.connect(self._plot_y_auto_changed)
-        plot_range_layout.addWidget(self.y_auto_check)
+        plot_range_layout.addWidget(self.y_auto_check, 1, 3)
+        plot_range_layout.setColumnStretch(1, 1)
+        plot_range_layout.setColumnStretch(2, 1)
         layout.addWidget(plot_range)
 
         corrections = QGroupBox("Run corrections")
         corrections_layout = QVBoxLayout(corrections)
-        self.corrections_help = QLabel(
-            "Forward/backward asymmetry fits use two detector groups and fit "
-            "(alpha Nᶠ − Nᴮ) / (alpha Nᶠ + Nᴮ). Alpha references a fit-parameter "
-            "number. Parameter maps, packing and fit ranges remain per run.")
+        self.corrections_help = QLabel()
         self.corrections_help.setWordWrap(True)
         self.corrections_help.setSizePolicy(
             QSizePolicy.Preferred, QSizePolicy.Minimum)
@@ -558,37 +601,58 @@ class AnalysisWorkspace(QWidget):
 
         self.forward_edit = QLineEdit()
         self.backward_edit = QLineEdit()
+        for editor in (self.forward_edit, self.backward_edit):
+            editor.setPlaceholderText("e.g. 1 3-5")
+            editor.setToolTip(
+                "Enter one-based detector numbers, inclusive ranges such as 3-5, "
+                "or detector names without spaces. Separate entries with spaces or commas.")
         self.t0_edit = QLineEdit()
-        self.t0_edit.setPlaceholderText(
-            "one bin applies to every selected detector")
         self.background_edit = QLineEdit()
+        self.background_edit.setPlaceholderText("F first F last B first B last")
+        self.background_edit.setToolTip(
+            "Inclusive raw-bin limits for estimating background. "
+            "Enter the forward pair followed by the backward pair.")
         self.data_range_edit = QLineEdit()
         self.mapping_edit = QLineEdit()
-        self.mapping_edit.setPlaceholderText("parameter numbers for map1 map2 …")
+        self.mapping_edit.setPlaceholderText("e.g. 3 5 for map1, map2")
+        self.mapping_edit.setToolTip(
+            "List fit parameter numbers in map order. Leave blank if the theory uses no map references.")
         self.alpha_edit = QLineEdit()
-        self.alpha_edit.setPlaceholderText("fit parameter number")
+        self.alpha_edit.setPlaceholderText("e.g. 4")
+        self.alpha_edit.setToolTip("Fit parameter number for the forward/backward detector balance.")
+        self.beta_edit = QLineEdit()
+        self.beta_edit.setPlaceholderText("blank uses 1")
+        self.beta_edit.setToolTip(
+            "Optional fit parameter number for the backward/forward asymmetry amplitude ratio. "
+            "Leave blank to use β = 1.")
         self.norm_edit = QLineEdit()
-        self.norm_edit.setPlaceholderText("normalization fit parameter number")
+        self.norm_edit.setPlaceholderText("e.g. 5")
+        self.norm_edit.setToolTip("Fit parameter number for the histogram normalization.")
         self.background_fit_edit = QLineEdit()
-        self.background_fit_edit.setPlaceholderText("background fit parameter number")
+        self.background_fit_edit.setPlaceholderText("e.g. 6")
+        self.background_fit_edit.setToolTip("Fit parameter number for the constant histogram background.")
         self.lifetime_edit = QLineEdit()
-        self.lifetime_edit.setPlaceholderText("optional; blank uses 2.197019 μs")
+        self.lifetime_edit.setPlaceholderText("blank uses 2.197019 μs")
+        self.lifetime_edit.setToolTip(
+            "Optional fit parameter number. Its value is the muon lifetime in μs.")
         self.fit_range_edit = QLineEdit()
-        self.fit_range_edit.setPlaceholderText("start stop; blank fits all prepared data")
+        self.fit_range_edit.setPlaceholderText("e.g. 0.1 8")
+        self.fit_range_edit.setToolTip(
+            "Enter the start and stop times in μs. Leave blank to fit all prepared data.")
         self.processing_rows = {}
         self.processing_labels = {}
         for key, label, editor in (
-            ("forward", "Forward detector(s)", self.forward_edit),
-            ("backward", "Backward detector(s)", self.backward_edit),
-            ("background", "Background bins", self.background_edit),
-            ("alpha", "Alpha parameter #", self.alpha_edit),
-            ("norm", "Normalization parameter #", self.norm_edit),
-            ("backgr.fit", "Background parameter #", self.background_fit_edit),
-            ("lifetime", "Muon lifetime parameter #", self.lifetime_edit),
-            ("t0", "t0 bin", self.t0_edit),
-            ("data", "Data bins", self.data_range_edit),
-            ("map", "Parameter map", self.mapping_edit),
-            ("fit", "Fit range (μs)", self.fit_range_edit),
+            ("forward", "Forward (detector IDs)", self.forward_edit),
+            ("backward", "Backward (detector IDs)", self.backward_edit),
+            ("background", "Background (raw bins)", self.background_edit),
+            ("alpha", "Alpha (parameter #)", self.alpha_edit),
+            ("norm", "Normalization (parameter #)", self.norm_edit),
+            ("backgr.fit", "Background (parameter #)", self.background_fit_edit),
+            ("lifetime", "Muon lifetime (parameter #)", self.lifetime_edit),
+            ("t0", "Time zero t0 (raw bin)", self.t0_edit),
+            ("data", "Data (raw bins)", self.data_range_edit),
+            ("map", "Parameter map (parameter #s)", self.mapping_edit),
+            ("fit", "Fit range (μs, start stop)", self.fit_range_edit),
         ):
             row_widget = QWidget()
             row = QHBoxLayout(row_widget)
@@ -596,16 +660,22 @@ class AnalysisWorkspace(QWidget):
             label_widget = QLabel(label)
             row.addWidget(label_widget)
             row.addWidget(editor, 1)
+            if key == "alpha":
+                row.addWidget(QLabel("Beta (parameter #)"))
+                row.addWidget(self.beta_edit, 1)
             corrections_layout.addWidget(row_widget)
             self.processing_rows[key] = row_widget
             self.processing_labels[key] = label_widget
         packing_row = QHBoxLayout()
-        packing_row.addWidget(QLabel("Fit packing"))
+        packing_row.addWidget(QLabel("Fit packing (bins per point)"))
         self.packing_spin = QSpinBox()
         self.packing_spin.setRange(1, 100000)
         self.packing_spin.setToolTip(
-            "Packing used to prepare the data supplied to the fit")
+            "Number of consecutive raw bins combined into one point for the fit.")
         packing_row.addWidget(self.packing_spin)
+        self.dead_time_button = QPushButton("Dead-time correction…")
+        self.dead_time_button.clicked.connect(self.edit_dead_time)
+        packing_row.addWidget(self.dead_time_button)
         packing_row.addStretch(1)
         corrections_layout.addLayout(packing_row)
 
@@ -776,6 +846,8 @@ class AnalysisWorkspace(QWidget):
         self.functions_edit.setPlainText(self.project.functions_text)
         self.custom_edit.setPlainText(self.project.custom_python or CUSTOM_EXAMPLE)
         self.original_edit.setPlainText(self.project.source_msr or "Not imported from an .msr file")
+        self.fit_method_combo.setCurrentIndex(
+            max(0, self.fit_method_combo.findData(self.project.fit_method)))
         self.tmin.setValue(float(self.project.display.get("t_start", 0)))
         self.tmax.setValue(float(self.project.display.get("t_stop", 8)))
         self.ymin.setValue(float(self.project.display.get("y_min", -0.3)))
@@ -841,8 +913,9 @@ class AnalysisWorkspace(QWidget):
             return
         arguments = " ".join(f"par {n + 1}" for n in range(spec.arity)) or "no parameters"
         description = spec.description or "No description available"
+        shift = " · Optional final time-shift parameter [μs]" if spec.optional_time_shift else ""
         self.theory_function_description.setText(
-            f"{description} · {spec.arity} argument(s): {arguments}")
+            f"{description} · {spec.arity} argument(s): {arguments}{shift}")
 
     def _insert_theory_function(self):
         key = self.theory_function_combo.currentData()
@@ -879,9 +952,11 @@ class AnalysisWorkspace(QWidget):
             for index, run in enumerate(self.project.runs):
                 source_name = Path(run.source).name if run.source else "no source"
                 label = run.label or source_name
+                period = self._run_period_suffix(run)
                 plot_state = "" if run.plot_enabled else " [not plotted]"
+                summed = f" (+{len(run.added_runs)} summed)" if run.added_runs else ""
                 self.run_combo.addItem(
-                    f"{index + 1}: {label} — {source_name}{plot_state}")
+                    f"{index + 1}: {label} — {source_name}{period}{summed}{plot_state}")
             if self.project.runs:
                 self.run_combo.setCurrentIndex(self.session.selected_run_index)
             del blocker
@@ -996,7 +1071,11 @@ class AnalysisWorkspace(QWidget):
             self._log(f"Run {run_number} is already loaded")
             return
         update_default_label = not run.label or run.label == source.stem
-        self._attach_data_source(target)
+        periods = self._choose_data_periods(target, preferred=run.period)
+        if not periods:
+            self._refresh_run_number_controls()
+            return
+        self._attach_data_source(target, period=periods[0])
         if update_default_label:
             self.session.current_run.label = target.stem
         self._ensure_data_loaded(force=True)
@@ -1164,9 +1243,11 @@ class AnalysisWorkspace(QWidget):
         for path in paths:
             try:
                 source = Path(path).expanduser().resolve()
-                self._attach_data_source(source, new_run=bool(self.project.runs))
-                self._ensure_data_loaded()
-                added += 1
+                for period in self._choose_data_periods(source, allow_all=True):
+                    self._attach_data_source(
+                        source, new_run=bool(self.project.runs), period=period)
+                    self._ensure_data_loaded()
+                    added += 1
             except Exception as exc:
                 self._log(f"Cannot add run {path}: {exc}")
         if added:
@@ -1194,22 +1275,27 @@ class AnalysisWorkspace(QWidget):
             return
         processing_keys = {
             "forward", "backward", "t0", "background", "backgr.fix",
-            "backgr.fit", "data", "packing", "alpha", "norm", "lifetime",
+            "backgr.fit", "data", "packing", "alpha", "beta", "norm", "lifetime",
             "fit",
         }
         for index, run in enumerate(self.project.runs):
             if run is source:
                 continue
             run.fittype = source.fittype
+            state = self.session.state(index)
+            if state.raw_data is not None or state.data is None:
+                run.dead_time_enabled = source.dead_time_enabled
+                run.dead_time_table_us = dict(source.dead_time_table_us)
             for key in processing_keys:
                 if source.tokens(key):
                     run.options[key] = list(source.tokens(key))
                 else:
                     run.options.pop(key, None)
-            if self.session.state(index).raw_data is not None:
+            if state.raw_data is not None:
                 try:
                     self.session.process_raw_data(index=index)
                 except Exception as exc:
+                    state.data = None
                     self._log(f"Run {index + 1} could not be reprocessed: {exc}")
         self._refresh_runs()
         self.redraw()
@@ -1227,7 +1313,22 @@ class AnalysisWorkspace(QWidget):
         for key in ("norm", "backgr.fit", "lifetime"):
             self.processing_rows[key].setVisible(single_histogram)
         self.processing_labels["forward"].setText(
-            "Histogram detector(s)" if single_histogram else "Forward detector(s)")
+            "Histogram (detector IDs)" if single_histogram else "Forward (detector IDs)")
+        self.data_range_edit.setPlaceholderText(
+            "first last" if single_histogram else "F first F last B first B last")
+        self.data_range_edit.setToolTip(
+            "Enter inclusive first and last raw bins. "
+            + ("" if single_histogram else "Enter the forward pair followed by the backward pair. ")
+            + "Leave blank to use good-bin limits from the file when available.")
+        t0_order = (
+            "For individual values, follow the order of the histogram detectors."
+            if single_histogram else
+            "For individual values, alternate forward and backward in detector order (F1 B1 F2 B2 …)."
+        )
+        self.t0_edit.setPlaceholderText("e.g. 400.25, or one value per detector")
+        self.t0_edit.setToolTip(
+            "Enter a raw-bin position for all selected detectors, or one per detector. Decimals are allowed. "
+            f"{t0_order} Leave blank to use t0 values from the file when available.")
         self.find_t0_button.setToolTip(
             "Set t0 and data range on the raw histogram"
             if single_histogram else
@@ -1240,17 +1341,15 @@ class AnalysisWorkspace(QWidget):
                 "packing and fit ranges remain per run.")
         else:
             self.corrections_help.setText(
-                "Forward/backward asymmetry fits use two detector groups and fit "
-                "(alpha Nᶠ − Nᴮ) / (alpha Nᶠ + Nᴮ). Alpha references a "
-                "fit-parameter number. Parameter maps, packing and fit ranges remain "
-                "per run.")
+                "Forward/backward asymmetry uses two background-subtracted detector groups. "
+                "A = (α Nᶠ − Nᴮ) / (α β Nᶠ + Nᴮ). Alpha and beta reference fit parameters.")
 
     def _refresh_processing_controls(self):
         run = self.session.current_run
         if run is None:
             values = {
                 "forward": [], "backward": [], "t0": [], "background": [],
-                "data": [], "alpha": [], "norm": [], "backgr.fit": [],
+                "data": [], "alpha": [], "beta": [], "norm": [], "backgr.fit": [],
                 "lifetime": [], "map": [], "fit": [],
             }
             fit_type, packing = 2, DEFAULT_PACKING
@@ -1259,7 +1358,7 @@ class AnalysisWorkspace(QWidget):
                 key: run.tokens(key)
                 for key in (
                     "forward", "backward", "t0", "background", "data",
-                    "alpha", "norm", "backgr.fit", "lifetime", "map", "fit",
+                    "alpha", "beta", "norm", "backgr.fit", "lifetime", "map", "fit",
                 )
             }
             fit_type = run.fittype
@@ -1275,6 +1374,7 @@ class AnalysisWorkspace(QWidget):
         self.background_edit.setText(" ".join(values["background"]))
         self.data_range_edit.setText(" ".join(values["data"]))
         self.alpha_edit.setText(" ".join(values["alpha"]))
+        self.beta_edit.setText(" ".join(values["beta"]))
         self.norm_edit.setText(" ".join(values["norm"]))
         self.background_fit_edit.setText(" ".join(values["backgr.fit"]))
         self.lifetime_edit.setText(" ".join(values["lifetime"]))
@@ -1291,13 +1391,102 @@ class AnalysisWorkspace(QWidget):
         finally:
             self._run_controls_busy = False
         has_raw_data = self.raw_data is not None
+        dead_time_enabled = run is not None and run.dead_time_enabled
+        unavailable_facility = self._dead_time_unavailable_facility()
+        self.dead_time_button.setEnabled(
+            run is not None and not unavailable_facility and (has_raw_data or self.data is None))
+        self.dead_time_button.setToolTip(
+            f"Dead-time correction is unavailable for {unavailable_facility} runs."
+            if unavailable_facility else
+            "Use a dead time for each detector (μs) and one good-frame count for the entire run.")
+        status = ""
+        if dead_time_enabled:
+            applied = self.data is not None and self.data.metadata.get("dead_time_corrected")
+            status = " (on)" if applied else " (pending)"
+        self.dead_time_button.setText(f"Dead-time correction{status}…")
         self.find_t0_button.setEnabled(has_raw_data)
         self.apply_t0_button.setEnabled(run is not None)
         self.reset_corrections_button.setEnabled(has_raw_data)
+        self.sum_runs_button.setEnabled(
+            run is not None and (has_raw_data or bool(run.added_runs) or self.data is None))
+        summed = f" ({len(run.added_runs)} added)" if run and run.added_runs else ""
+        self.sum_runs_button.setText(f"Sum runs{summed}…")
         self._refresh_run_number_controls()
 
     def _default_run_for_raw_data(self, path: Path) -> RunConfig:
         return self.session.default_run_for_raw_data(path)
+
+    def edit_sum_runs(self):
+        try:
+            self._ensure_data_loaded()
+        except Exception as exc:
+            self._error(f"Cannot load the primary run: {exc}")
+            return
+        run = self.session.current_run
+        source = self._selected_source_path()
+        if run is None or source is None:
+            return
+        if self.raw_data is None:
+            self._error("Summing runs requires a primary raw histogram file.")
+            return
+        dialog = SumRunsDialog(source, run.added_runs, self)
+        while dialog.exec_() == dialog.Accepted:
+            try:
+                added = dialog.added_runs()
+                if added == run.added_runs:
+                    return
+                parameters = self.session.set_added_runs(added)
+            except Exception as exc:
+                self._error(f"Cannot sum runs: {exc}")
+                continue
+            self._report_added_parameters(parameters)
+            self._refresh_processing_controls()
+            self._refresh_run_selector()
+            self._refresh_runs()
+            self.redraw()
+            return
+
+    def _dead_time_unavailable_facility(self) -> str:
+        run = self.session.current_run
+        if run is None:
+            return ""
+        metadata = self.raw_data.metadata if self.raw_data is not None else {}
+        facility = str(metadata.get("facility") or run.facility).strip().upper()
+        return facility if facility in {"PSI", "TRIUMF"} else ""
+
+    def edit_dead_time(self):
+        if self.raw_data is None and self.data is None:
+            try:
+                self._ensure_data_loaded()
+            except Exception as exc:
+                self._error(f"Could not load data for dead-time correction: {exc}")
+                return
+        run = self.session.current_run
+        if (run is None or self._dead_time_unavailable_facility()
+                or (self.raw_data is None and not run.dead_time_enabled)):
+            return
+        dialog = DeadTimeDialog(run, self.raw_data, self)
+        if dialog.exec_() != dialog.Accepted:
+            return
+        previous = run.dead_time_enabled, run.dead_time_table_us, run.dead_time_good_frames
+        run.dead_time_enabled = dialog.enabled.isChecked()
+        run.dead_time_table_us = dialog.table
+        run.dead_time_good_frames = dialog.good_frames
+        try:
+            if self.raw_data is not None and (
+                    run.dead_time_enabled or self.data is not None or previous[0]):
+                self._report_added_parameters(self.session.process_raw_data())
+            elif self.raw_data is None:
+                self._ensure_data_loaded(force=True)
+        except Exception as exc:
+            if run.dead_time_enabled or self.data is not None:
+                run.dead_time_enabled, run.dead_time_table_us, run.dead_time_good_frames = previous
+                self._error(f"Could not apply dead-time settings: {exc}")
+                return
+            self._log(f"Dead-time correction disabled. Run still needs processing: {exc}")
+        self._refresh_processing_controls()
+        self._refresh_runs()
+        self.redraw()
 
     def edit_corrections_visually(self):
         if self.raw_data is None:
@@ -1309,19 +1498,24 @@ class AnalysisWorkspace(QWidget):
             dialog = RunCorrectionsDialog(self.raw_data, run, self)
             if dialog.exec_() != dialog.Accepted:
                 return
-            dialog.apply_to(run)
+            updated = copy.deepcopy(run)
+            dialog.apply_to(updated)
             self._refresh_processing_controls()
+            for key, editor in (("t0", self.t0_edit), ("data", self.data_range_edit),
+                                ("background", self.background_edit)):
+                editor.setText(" ".join(updated.tokens(key)))
             self._apply_processing_controls()
         except Exception as exc:
             self._error(f"Visual correction editor failed: {exc}")
 
     def _apply_processing_controls(self):
+        run = self.session.current_run
+        if run is None:
+            return
+        previous_fit_type = run.fittype
+        previous_options = run.options.copy()
         try:
-            run = self.session.current_run
-            if run is None:
-                return
             run.label = self.run_label_edit.text().strip()
-            previous_fit_type = run.fittype
             run.fittype = int(self.fit_type_combo.currentData())
             entries = {
                 "forward": self._tokens(self.forward_edit.text()),
@@ -1330,6 +1524,7 @@ class AnalysisWorkspace(QWidget):
                 "background": self._tokens(self.background_edit.text()),
                 "data": self._tokens(self.data_range_edit.text()),
                 "alpha": self._tokens(self.alpha_edit.text()),
+                "beta": self._tokens(self.beta_edit.text()),
                 "norm": self._tokens(self.norm_edit.text()),
                 "backgr.fit": self._tokens(self.background_fit_edit.text()),
                 "lifetime": self._tokens(self.lifetime_edit.text()),
@@ -1340,6 +1535,7 @@ class AnalysisWorkspace(QWidget):
             if run.fittype == 0:
                 entries["backward"] = []
                 entries["alpha"] = []
+                entries["beta"] = []
                 entries["background"] = []
                 run.options.pop("backgr.fix", None)
                 if previous_fit_type == 2 and len(entries["t0"]) % 2 == 0:
@@ -1357,20 +1553,25 @@ class AnalysisWorkspace(QWidget):
                     run.options.pop(key, None)
             added_parameters = (
                 self.session.process_raw_data() if self.raw_data is not None else ())
-            self._report_added_parameters(added_parameters)
-            self._refresh_processing_controls()
-            self._refresh_run_selector()
-            self._refresh_runs()
-            self.redraw()
         except Exception as exc:
+            run.fittype = previous_fit_type
+            run.options = previous_options
             self._error(f"Detector processing failed: {exc}")
+            return
+        self._report_added_parameters(added_parameters)
+        self._refresh_processing_controls()
+        self._refresh_run_selector()
+        self._refresh_runs()
+        self.redraw()
 
     def _reset_processing_controls(self):
         if self.raw_data is None:
             return
         source = Path(self.raw_data.metadata.get("source", "raw-data"))
         default = self._default_run_for_raw_data(source)
+        default.added_runs = self.session.current_run.added_runs
         self.project.runs[self.session.selected_run_index] = default
+        self.session.state().data = None
         self._refresh_processing_controls()
         self._apply_processing_controls()
 
@@ -1381,7 +1582,11 @@ class AnalysisWorkspace(QWidget):
             plot_state = "shown" if run.plot_enabled else "not shown"
             lines.append(
                 f"RUN {n}: {run.label or Path(run.source).name} ({plot_state}){selected}\n"
-                f"  {run.source} [{run.instrument}, {run.facility}, {run.format_hint}]")
+                f"  {run.source}{self._run_period_suffix(run)} "
+                f"[{run.instrument}, {run.facility}, {run.format_hint}]")
+            for added in run.added_runs:
+                t0 = " ".join(added.t0) or "from file"
+                lines.append(f"  Summed: {added.source} (t0: {t0})")
             lines.append(f"  fittype={run.fittype}; forward={run.tokens('forward')}; backward={run.tokens('backward')}")
             lines.append(f"  t0={run.tokens('t0')}; background={run.tokens('background')}; data={run.tokens('data')}")
             if run.fittype == 0:
@@ -1389,17 +1594,15 @@ class AnalysisWorkspace(QWidget):
                     f"  norm={run.tokens('norm')}; backgr.fit={run.tokens('backgr.fit')}; "
                     f"lifetime={run.tokens('lifetime') or ['default 2.197019 μs']}")
             else:
-                alpha = run.tokens("alpha")
-                alpha_description = str(alpha)
-                if alpha:
+                for key in ("alpha", "beta"):
                     try:
-                        parameter = self.session.alpha_parameter(n - 1)
-                        if parameter is not None:
-                            alpha_description = (
-                                f"parameter {parameter.index} ({parameter.name}) = {parameter.value:g}")
+                        parameter = self.session.asymmetry_parameter(n - 1, key)
+                        description = (
+                            "1 (default)" if parameter is None else
+                            f"parameter {parameter.index} ({parameter.name}) = {parameter.value:g}")
                     except ValueError as exc:
-                        alpha_description = f"invalid ({exc})"
-                lines.append(f"  alpha={alpha_description}")
+                        description = f"invalid ({exc})"
+                    lines.append(f"  {key}={description}")
             lines.append(
                 f"  map={run.tokens('map')}; fit={run.tokens('fit')}; "
                 f"packing={run.tokens('packing')}")
@@ -1430,7 +1633,7 @@ class AnalysisWorkspace(QWidget):
         except ValueError as exc:
             self._error(f"Cannot apply parameters: {exc}")
             return
-        suffix = f"; refreshed alpha for {refreshed} run(s)" if refreshed else ""
+        suffix = f". Refreshed detector calibration for {refreshed} run(s)" if refreshed else ""
         self._log(f"Applied {len(self.project.parameters)} parameters{suffix}")
         self._refresh_runs()
         self.redraw()
@@ -1509,7 +1712,7 @@ class AnalysisWorkspace(QWidget):
         self.revert_fit_button.setText(
             "Revert fit" if restoring_result else "Restore fit")
         label = "fit result" if restoring_result else "pre-fit parameters"
-        suffix = f"; refreshed alpha for {refreshed} run(s)" if refreshed else ""
+        suffix = f". Refreshed detector calibration for {refreshed} run(s)" if refreshed else ""
         self._log(f"Restored {label}{suffix}")
         self._refresh_runs()
         self.redraw()
@@ -1517,6 +1720,7 @@ class AnalysisWorkspace(QWidget):
     def _sync(self):
         self._sync_parameters()
         self._sync_fourier_settings()
+        self.project.fit_method = self.fit_method_combo.currentData()
         self.project.theory = self.theory_edit.toPlainText()
         self.project.functions_text = self.functions_edit.toPlainText()
         self.project.custom_python = self.custom_edit.toPlainText()
@@ -1577,15 +1781,46 @@ class AnalysisWorkspace(QWidget):
             "Data (*.txt *.csv *.dat *.nxs *.nexus *.h5 *.hdf5 *.bin *.mdu *.root *.mud *.msr);;All files (*)")
         if file:
             try:
-                self._attach_data_source(Path(file))
+                source = Path(file)
+                run = self.session.current_run
+                periods = self._choose_data_periods(
+                    source, preferred=run.period if run else None)
+                if not periods:
+                    return
+                self._attach_data_source(source, period=periods[0])
                 self._ensure_data_loaded()
                 self.redraw()
             except Exception as exc:
                 self._error(f"Data source failed: {exc}")
 
-    def _attach_data_source(self, path, *, persist=True, new_run=False):
+    def _choose_data_periods(self, path, *, allow_all=False, preferred=None):
+        if not NexusLoader.can_load(path):
+            return (None,)
+        labels = NexusLoader.period_labels(path)
+        if len(labels) == 1:
+            return (None,)
+        items = [f"Period {number}" + (f" — {label}" if label else "")
+                 for number, label in enumerate(labels, 1)]
+        if allow_all:
+            items.append("All periods as separate runs")
+        current = preferred - 1 if preferred is not None and 1 <= preferred <= len(labels) else 0
+        choice, accepted = QInputDialog.getItem(
+            self, "Select NeXus period", path.name, items, current, False)
+        if not accepted:
+            return ()
+        selected = items.index(choice) + 1
+        return (selected,) if selected <= len(labels) else tuple(range(1, len(labels) + 1))
+
+    @staticmethod
+    def _run_period_suffix(run):
+        if run.period is None:
+            return ""
+        label = run.file_metadata.get("period_label")
+        return f" · P{run.period}" + (f" ({label})" if label else "")
+
+    def _attach_data_source(self, path, *, persist=True, new_run=False, period=None):
         source = self.session.attach_data_source(
-            path, persist=persist, new_run=new_run)
+            path, persist=persist, new_run=new_run, period=period)
         self._log(f"Data source: {source.name} (loads on demand)")
         self._refresh_run_selector()
         self._refresh_processing_controls()
@@ -1617,6 +1852,8 @@ class AnalysisWorkspace(QWidget):
         self._report_added_parameters(outcome.added_parameters)
         if selected == self.session.selected_run_index:
             self._refresh_processing_controls()
+        if self.project.runs[selected].period is not None:
+            self._refresh_run_selector()
         self._refresh_runs()
         self._refresh_metadata_table()
         if state.data is not None and state.source_path is not None:
@@ -1678,6 +1915,8 @@ class AnalysisWorkspace(QWidget):
                 for run in self.project.runs:
                     if run.source and not Path(run.source).is_absolute():
                         run.source = str((old_root / run.source).resolve())
+                    for added in run.added_runs:
+                        added.source = str(self.project.resolve(added.source))
             self.project.save(destination)
             self._log(f"Saved {destination}")
             self.title_changed.emit()
@@ -1752,7 +1991,7 @@ class AnalysisWorkspace(QWidget):
             tmax = self.project.display["t_stop"]
             t = np.linspace(tmin, tmax, 1400)
             self._ensure_all_data_loaded(plotted_only=True)
-            # Keep plotted asymmetry synchronized with the current alpha even
+            # Keep plotted asymmetry synchronized with alpha and beta even
             # when redraw is initiated somewhere other than Apply parameters.
             self.session.refresh_parameter_dependent_data()
             self.canvas.figure.clear()
@@ -1861,7 +2100,9 @@ class AnalysisWorkspace(QWidget):
         metadata = dict(getattr(data, "metadata", {}) or {})
         metadata.update(run.file_metadata or {})
         run_number = infer_run_number(run.source, metadata)
-        return str(run_number) if run_number is not None else f"Run {index + 1}"
+        label = str(run_number) if run_number is not None else f"Run {index + 1}"
+        label += AnalysisWorkspace._run_period_suffix(run)
+        return f"{label} (+{len(run.added_runs)})" if run.added_runs else label
 
     def _evaluate_plot_model(self, run, fit_data, plot_data, time):
         parameter_values = None
@@ -2007,6 +2248,8 @@ class AnalysisWorkspace(QWidget):
             self._sync()
             if len(self.project.runs) != 1:
                 raise ValueError("Sequential fitting requires exactly one run")
+            if self.project.runs[0].added_runs:
+                raise ValueError("Sequential fitting requires a reference with one data file and no added runs")
             if self.project.location is None:
                 raise ValueError("Save the reference project before starting a sequential fit")
         except Exception as exc:
@@ -2157,6 +2400,7 @@ class AnalysisWorkspace(QWidget):
                 self.project,
                 [(run, data) for _index, run, data in prepared],
             )
+            self.project.last_fit = result.to_record()
             if result.automatically_fixed:
                 by_index = {
                     parameter.index: parameter.name
@@ -2169,16 +2413,6 @@ class AnalysisWorkspace(QWidget):
                     "Automatically fixed unused parameters for this fit: "
                     f"{descriptions}")
             if not result.valid:
-                self.project.last_fit = FitRecord(
-                    valid=False,
-                    chi2=result.chi2,
-                    ndf=result.ndf,
-                    values=result.values,
-                    errors=result.errors,
-                    run_chi2=result.run_chi2,
-                    run_points=result.run_points,
-                    message="MINUIT did not converge to a valid minimum",
-                )
                 self._log("MINUIT did not converge to a valid minimum; parameters NOT applied")
                 if not self.save_project():
                     self._log("The failed fit record was not saved")
@@ -2190,23 +2424,21 @@ class AnalysisWorkspace(QWidget):
             self._populate_parameters_only()
             self._sync_parameters()
             self.session.refresh_parameter_dependent_data()
-            self.project.last_fit = FitRecord(
-                valid=True,
-                chi2=result.chi2,
-                ndf=result.ndf,
-                values=result.values,
-                errors=result.errors,
-                run_chi2=result.run_chi2,
-                run_points=result.run_points,
-            )
             self._remember_fit_parameters(
                 before_fit_text, self.parameters_edit.toPlainText())
-            self._log(f"MINUIT2: χ²={result.chi2:.5g}, NDF={result.ndf}, χ²/NDF={result.chi2/result.ndf:.5g}")
-            for (index, run, _data), chi2, points in zip(
-                    prepared, result.run_chi2, result.run_points):
+            if result.fit_method == FIT_POISSON:
+                statistic_name = "Poisson deviance"
+                run_statistics = result.run_deviance
+                self._log(f"MINUIT2: Poisson deviance={result.deviance:.5g}, NDF={result.ndf}")
+            else:
+                statistic_name = "χ²"
+                run_statistics = result.run_chi2
+                self._log(f"MINUIT2: χ²={result.chi2:.5g}, NDF={result.ndf}, χ²/NDF={result.chi2/result.ndf:.5g}")
+            for (index, run, _data), statistic, points in zip(
+                    prepared, run_statistics, result.run_points):
                 self._log(
                     f"  Run {index + 1} {run.label or Path(run.source).name}: "
-                    f"χ²={chi2:.5g} for {points} points")
+                    f"{statistic_name}={statistic:.5g} for {points} points")
             self.redraw()
             if not self.save_project():
                 self._log("The fit result was not saved")

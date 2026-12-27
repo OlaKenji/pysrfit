@@ -7,12 +7,15 @@ select raw-histogram/asymmetry preparation respectively.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
+import math
 import re
 
 import numpy as np
 
 from .base import CountSpectrum, HistogramRun, Spectrum
-from ..models import RunConfig
+from .dead_time import correct_detector_bins, dead_time_factors
+from ..models import AddedRun, RunConfig
 
 
 _INTEGER_RANGE = re.compile(r"^(\d+)-(\d+)$")
@@ -90,41 +93,150 @@ def _t0_groups(
     return tokens[0::2], tokens[1::2]
 
 
-def _require_integer_t0(values: Sequence[float]) -> list[int]:
-    if any(abs(value - round(value)) > 1e-8 for value in values):
-        raise NotImplementedError("Fractional-bin t0 needs validated interpolation and error propagation")
-    result = [int(round(value)) for value in values]
-    if any(value < 0 for value in result):
-        raise ValueError("t0 cannot be negative")
-    return result
+def _bin_shift(value: float) -> tuple[int, float]:
+    nearest = round(value)
+    if abs(value - nearest) < 1e-8:
+        return nearest, 0.0
+    lower = math.floor(value)
+    return lower, value - lower
 
 
-def _aligned_group(
+@dataclass
+class _DetectorGroup:
+    data: HistogramRun
+    indices: list[int]
+    t0: list[float]
+    factors: dict[int, float]
+
+
+def _packed_group(
     data: HistogramRun,
     indices: Sequence[int],
     t0_values: Sequence[float],
-    reference_channels: np.ndarray,
-) -> np.ndarray:
-    t0 = _require_integer_t0(t0_values)
-    reference_t0 = t0[0]
-    result = np.zeros(len(reference_channels), dtype=float)
-    for index, detector_t0 in zip(indices, t0):
-        channels = reference_channels + detector_t0 - reference_t0
-        if len(channels) and (channels[0] < 0 or channels[-1] >= data.counts.shape[1]):
+    reference_t0: float,
+    start: int,
+    stop: int,
+    packing: int,
+    factors: dict[int, float],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Rebin onto the reference histogram's grid using raw-bin overlaps."""
+    if packing < 1:
+        raise ValueError("packing must be at least one")
+    points = (stop - start + 1) // packing
+    if points < 1:
+        raise ValueError("Packing is larger than the available data")
+    count = points * packing
+    result = np.zeros(points, dtype=float)
+    variance = np.zeros_like(result)
+    adjacent_covariance = np.zeros(points - 1, dtype=float)
+    for index, detector_t0 in zip(indices, t0_values):
+        shift, fraction = _bin_shift(detector_t0 - reference_t0)
+        first = start + shift
+        end = first + count + (fraction > 0)
+        if first < 0 or end > data.counts.shape[1]:
             raise ValueError("Detector grouping/t0 alignment runs outside a histogram")
-        result += data.counts[index, channels]
-    return result
+        channels = np.arange(first, end)
+        values, variances = correct_detector_bins(
+            data.counts[index, first:end], factors.get(index, 0.0),
+            data.detectors[index].number, channels,
+        )
+        blocks = values[:count].reshape(-1, packing)
+        variance_blocks = variances[:count].reshape(-1, packing)
+        if fraction == 0:
+            result += blocks.sum(axis=1)
+            variance += variance_blocks.sum(axis=1)
+            continue
+        # Interior raw bins enter each packed point once. The two edge
+        # bins contribute by overlap, and neighbors share one edge bin.
+        right = values[packing::packing]
+        right_variance = variances[packing::packing]
+        left_weight = 1.0 - fraction
+        result += (blocks[:, 1:].sum(axis=1)
+                   + left_weight * blocks[:, 0] + fraction * right)
+        variance += (variance_blocks[:, 1:].sum(axis=1)
+                     + left_weight**2 * variance_blocks[:, 0]
+                     + fraction**2 * right_variance)
+        adjacent_covariance += fraction * left_weight * right_variance[:-1]
+    return result, variance, adjacent_covariance
 
 
-def _common_offset_bounds(
+def _sum_groups(
+    groups: list[_DetectorGroup], reference_t0: float, start: int, stop: int, packing: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    primary = groups[0]
+    counts, variance, covariance = _packed_group(
+        primary.data, primary.indices, primary.t0, reference_t0, start, stop, packing, primary.factors)
+    for group in groups[1:]:
+        added_counts, added_variance, added_covariance = _packed_group(
+            group.data, group.indices, group.t0, reference_t0, start, stop, packing, group.factors)
+        counts += added_counts
+        variance += added_variance
+        covariance += added_covariance
+    return counts, variance, covariance
+
+
+def _source_groups(
+    data: HistogramRun, run: RunConfig, forward: list[int], backward: list[int],
+    added: Sequence[tuple[AddedRun, HistogramRun]],
+) -> tuple[list[_DetectorGroup], list[_DetectorGroup]]:
+    f_t0, b_t0 = _t0_groups(data, run, forward, backward)
+    factors = dead_time_factors(data, run, forward + backward)
+    forward_groups = [_DetectorGroup(data, forward, f_t0, factors)]
+    backward_groups = [_DetectorGroup(data, backward, b_t0, factors)] if backward else []
+    for config, raw in added:
+        try:
+            for key in ("facility", "instrument", "format"):
+                primary = str(data.metadata.get(key, "")).casefold()
+                secondary = str(raw.metadata.get(key, "")).casefold()
+                if primary and secondary and primary != secondary:
+                    raise ValueError(f"{key} does not match the primary run")
+            if not math.isclose(data.channel_width_us, raw.channel_width_us, rel_tol=1e-6):
+                raise ValueError("raw time-bin width does not match the primary run")
+
+            def matching_indices(indices: list[int]) -> list[int]:
+                matched = [raw.detector_index(data.detectors[index].number) for index in indices]
+                for primary_index, added_index in zip(indices, matched):
+                    if (data.detectors[primary_index].name.strip().casefold()
+                            != raw.detectors[added_index].name.strip().casefold()):
+                        raise ValueError(
+                            f"detector {data.detectors[primary_index].number} has a different layout")
+                return matched
+
+            added_forward = matching_indices(forward)
+            added_backward = matching_indices(backward)
+            added_config = RunConfig(
+                options={"t0": config.t0},
+                dead_time_enabled=run.dead_time_enabled,
+                dead_time_table_us=run.dead_time_table_us,
+            )
+            f_t0, b_t0 = _t0_groups(raw, added_config, added_forward, added_backward)
+            if run.dead_time_enabled and raw.metadata.get("good_frames") is None:
+                raise ValueError("the data file must supply its own good-frame count for dead-time correction")
+            factors = dead_time_factors(raw, added_config, added_forward + added_backward)
+        except ValueError as exc:
+            raise ValueError(f"Added run {config.source}: {exc}") from exc
+        forward_groups.append(_DetectorGroup(raw, added_forward, f_t0, factors))
+        if backward:
+            backward_groups.append(_DetectorGroup(raw, added_backward, b_t0, factors))
+    return forward_groups, backward_groups
+
+
+def _reference_channel_bounds(
     data: HistogramRun,
-    groups: Sequence[tuple[Sequence[int], Sequence[float]]],
+    reference_t0: float,
+    groups: list[_DetectorGroup],
 ) -> tuple[int, int]:
-    lower, upper = 0, data.counts.shape[1] - 1
-    for _, values in groups:
-        t0 = _require_integer_t0(values)
-        lower = max(lower, max(-value for value in t0))
-        upper = min(upper, min(data.counts.shape[1] - 1 - value for value in t0))
+    if not math.isfinite(reference_t0):
+        raise ValueError("t0 must be finite")
+    lower, upper = math.floor(reference_t0), data.counts.shape[1] - 1
+    for group in groups:
+        maximum = group.data.counts.shape[1] - 1
+        for value in group.t0:
+            if not math.isfinite(value) or not 0 <= value <= maximum:
+                raise ValueError(f"t0 must be a finite bin between 0 and {maximum}")
+            shift, fraction = _bin_shift(value - reference_t0)
+            lower = max(lower, -shift)
+            upper = min(upper, maximum - shift - (fraction > 0))
     return lower, upper
 
 
@@ -135,54 +247,55 @@ def _range_from_metadata(data: HistogramRun, index: int) -> tuple[int, int] | No
     return detector.first_good_bin, min(detector.last_good_bin, data.counts.shape[1] - 1)
 
 
-def _pack(values: np.ndarray, packing: int) -> tuple[np.ndarray, int]:
-    if packing < 1:
-        raise ValueError("packing must be at least one")
-    count = (len(values) // packing) * packing
-    if not count:
-        raise ValueError("Packing is larger than the available data")
-    return values[:count].reshape(-1, packing).sum(axis=1), count
-
-
 def _background(
-    data: HistogramRun,
-    indices: Sequence[int],
-    t0: Sequence[float],
+    groups: list[_DetectorGroup],
     start: int,
     stop: int,
 ) -> tuple[float, float]:
-    if not 0 <= start <= stop < data.counts.shape[1]:
+    reference = groups[0]
+    if not 0 <= start <= stop < reference.data.counts.shape[1]:
         raise ValueError("Background bin range is outside the reference histogram")
-    channels = np.arange(start, stop + 1, dtype=int)
-    values = _aligned_group(data, indices, t0, channels)
-    mean = float(np.mean(values))
-    variance_of_mean = float(np.sum(values)) / len(values) ** 2
-    return mean, variance_of_mean
+    if len(groups) > 1:
+        # A shifted added run can lack the first or last raw channels of the
+        # primary run. Estimate the background from the common exposure.
+        for group in groups:
+            for value in group.t0:
+                shift, fraction = _bin_shift(value - reference.t0[0])
+                start = max(start, -shift)
+                stop = min(stop, group.data.counts.shape[1] - 1 - shift - (fraction > 0))
+        if stop < start:
+            raise ValueError("No common background bins after aligning added runs")
+    size = stop - start + 1
+    values, variances, _ = _sum_groups(groups, reference.t0[0], start, stop, size)
+    return float(values[0]) / size, float(variances[0]) / size**2
 
 
 def asymmetry_from_components(
     spectrum: Spectrum,
     alpha: float,
+    beta: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Recalculate asymmetry and uncertainty from cached detector components."""
     components = spectrum.metadata.get("asymmetry_components")
     if not isinstance(components, dict):
-        raise ValueError("Asymmetry spectrum has no detector components for floating alpha")
+        raise ValueError("Asymmetry spectrum has no raw detector components")
     if not np.isfinite(alpha) or alpha <= 0:
         raise ValueError("Alpha must be positive")
+    if not np.isfinite(beta) or beta <= 0:
+        raise ValueError("Beta must be positive")
     forward = np.asarray(components["forward"], dtype=float)
     backward = np.asarray(components["backward"], dtype=float)
     forward_variance = np.asarray(components["forward_variance"], dtype=float)
     backward_variance = np.asarray(components["backward_variance"], dtype=float)
-    denominator = alpha * forward + backward
-    if np.any(denominator <= 0):
+    denominator = alpha * beta * forward + backward
+    if np.any(~np.isfinite(denominator)) or np.any(denominator <= 0):
         raise ValueError(
             "Nonpositive denominator after background subtraction. "
             "Try increasing packing or adjusting the data and background ranges."
         )
     asymmetry = (alpha * forward - backward) / denominator
-    derivative_forward = 2 * alpha * backward / denominator**2
-    derivative_backward = -2 * alpha * forward / denominator**2
+    derivative_forward, derivative_backward = _asymmetry_derivatives(
+        forward, backward, alpha, beta, denominator)
     variance = (
         derivative_forward**2 * forward_variance
         + derivative_backward**2 * backward_variance
@@ -192,7 +305,30 @@ def asymmetry_from_components(
     return asymmetry, np.sqrt(variance)
 
 
-def make_asymmetry(data: HistogramRun, run: RunConfig, alpha: float = 1.0) -> Spectrum:
+def _asymmetry_derivatives(forward, backward, alpha, beta, denominator):
+    factor = alpha * (1.0 + beta) / denominator**2
+    return factor * backward, -factor * forward
+
+
+def asymmetry_adjacent_covariance(
+    spectrum: Spectrum, alpha: float, beta: float = 1.0,
+) -> np.ndarray | None:
+    """Counting covariance between neighboring asymmetry points."""
+    components = spectrum.metadata.get("asymmetry_components", {})
+    if "forward_adjacent_covariance" not in components:
+        return None
+    forward, backward = components["forward"], components["backward"]
+    denominator = alpha * beta * forward + backward
+    df, db = _asymmetry_derivatives(forward, backward, alpha, beta, denominator)
+    return (df[:-1] * df[1:] * components["forward_adjacent_covariance"]
+            + db[:-1] * db[1:] * components["backward_adjacent_covariance"])
+
+
+def make_asymmetry(
+    data: HistogramRun, run: RunConfig, alpha: float = 1.0, *,
+    beta: float = 1.0,
+    added: Sequence[tuple[AddedRun, HistogramRun]] = (),
+) -> Spectrum:
     """Build a musrfit type-2 forward/backward asymmetry spectrum."""
     if run.fittype != 2:
         raise ValueError(f"Asymmetry preparation requires fittype 2, got {run.fittype}")
@@ -200,29 +336,30 @@ def make_asymmetry(data: HistogramRun, run: RunConfig, alpha: float = 1.0) -> Sp
     backward = detector_group(data, run.tokens("backward"))
     if set(forward) & set(backward):
         raise ValueError("Forward and backward detector groups must not overlap")
-    forward_t0, backward_t0 = _t0_groups(data, run, forward, backward)
-    forward_t0_int = _require_integer_t0(forward_t0)
-    backward_t0_int = _require_integer_t0(backward_t0)
-
-    lower, upper = _common_offset_bounds(
-        data, ((forward, forward_t0), (backward, backward_t0)))
+    forward_groups, backward_groups = _source_groups(data, run, forward, backward, added)
+    forward_t0, backward_t0 = forward_groups[0].t0, backward_groups[0].t0
+    reference_t0 = forward_t0[0]
+    lower, upper = _reference_channel_bounds(data, reference_t0, forward_groups + backward_groups)
+    shift, fraction = _bin_shift(backward_t0[0] - reference_t0)
     data_range = [int(value) for value in _numbers(run, "data", default=[])]
     if data_range:
         if len(data_range) < 4:
             raise ValueError("Asymmetry data range needs forward-first/last and backward-first/last")
-        lower = max(lower, data_range[0] - forward_t0_int[0], data_range[2] - backward_t0_int[0])
-        upper = min(upper, data_range[1] - forward_t0_int[0], data_range[3] - backward_t0_int[0])
+        lower = max(lower, data_range[0], data_range[2] - shift)
+        upper = min(upper, data_range[1], data_range[3] - shift - (fraction > 0))
     else:
         forward_good = _range_from_metadata(data, forward[0])
         backward_good = _range_from_metadata(data, backward[0])
         if forward_good and backward_good:
-            lower = max(lower, forward_good[0] - forward_t0_int[0], backward_good[0] - backward_t0_int[0])
-            upper = min(upper, forward_good[1] - forward_t0_int[0], backward_good[1] - backward_t0_int[0])
+            lower = max(lower, forward_good[0], backward_good[0] - shift)
+            upper = min(upper, forward_good[1], backward_good[1] - shift - (fraction > 0))
     if upper < lower:
         raise ValueError("Empty overlap after applying t0 and data ranges")
-    offsets = np.arange(lower, upper + 1, dtype=int)
-    raw_forward = _aligned_group(data, forward, forward_t0, forward_t0_int[0] + offsets)
-    raw_backward = _aligned_group(data, backward, backward_t0, backward_t0_int[0] + offsets)
+    packing = int(_numbers(run, "packing", default=[1])[0])
+    packed_forward, forward_variance, forward_cov = _sum_groups(
+        forward_groups, reference_t0, lower, upper, packing)
+    packed_backward, backward_variance, backward_cov = _sum_groups(
+        backward_groups, reference_t0, lower, upper, packing)
 
     fixed_background = _numbers(run, "backgr.fix", default=[])
     if fixed_background:
@@ -233,21 +370,20 @@ def make_asymmetry(data: HistogramRun, run: RunConfig, alpha: float = 1.0) -> Sp
     else:
         ranges = [int(value) for value in _numbers(run, "background", 4)]
         background_forward, variance_forward = _background(
-            data, forward, forward_t0, ranges[0], ranges[1])
+            forward_groups, ranges[0], ranges[1])
         background_backward, variance_backward = _background(
-            data, backward, backward_t0, ranges[2], ranges[3])
+            backward_groups, ranges[2], ranges[3])
 
-    packing = int(_numbers(run, "packing", default=[1])[0])
-    packed_forward, count = _pack(raw_forward, packing)
-    packed_backward, _ = _pack(raw_backward, packing)
     corrected_forward = packed_forward - packing * background_forward
     corrected_backward = packed_backward - packing * background_backward
-    forward_variance = packed_forward + packing**2 * variance_forward
-    backward_variance = packed_backward + packing**2 * variance_backward
-    time = offsets[:count].reshape(-1, packing).mean(axis=1) * data.channel_width_us
+    forward_variance += packing**2 * variance_forward
+    backward_variance += packing**2 * variance_backward
+    time = (lower - reference_t0 + (packing - 1) / 2
+            + np.arange(len(packed_forward)) * packing) * data.channel_width_us
     metadata = {
         **data.metadata,
-        "derived": "asymmetry", "fit_type": 2, "alpha": alpha, "packing": packing,
+        "derived": "asymmetry", "fit_type": 2, "alpha": alpha, "beta": beta, "packing": packing,
+        "dead_time_corrected": run.dead_time_enabled,
         "forward": [data.detectors[index].number for index in forward],
         "backward": [data.detectors[index].number for index in backward],
         "t0": [value for pair in zip(forward_t0, backward_t0) for value in pair],
@@ -259,43 +395,51 @@ def make_asymmetry(data: HistogramRun, run: RunConfig, alpha: float = 1.0) -> Sp
             "backward_variance": backward_variance,
         },
     }
+    if np.any(forward_cov) or np.any(backward_cov):
+        metadata["asymmetry_components"].update(
+            forward_adjacent_covariance=forward_cov, backward_adjacent_covariance=backward_cov)
+    if added:
+        metadata["summed_run_count"] = 1 + len(added)
     placeholder = Spectrum(
         time,
         np.zeros_like(time, dtype=float),
         np.ones_like(time, dtype=float),
         metadata,
     )
-    asymmetry, error = asymmetry_from_components(placeholder, alpha)
+    asymmetry, error = asymmetry_from_components(placeholder, alpha, beta)
     placeholder.asymmetry = asymmetry
     placeholder.error = error
     return placeholder
 
 
-def make_histogram(data: HistogramRun, run: RunConfig) -> CountSpectrum:
-    """Build packed raw counts for a musrfit type-0 single-histogram fit."""
+def make_histogram(
+    data: HistogramRun, run: RunConfig, *,
+    added: Sequence[tuple[AddedRun, HistogramRun]] = (),
+) -> CountSpectrum:
+    """Build packed counts for a musrfit type-0 single-histogram fit."""
     if run.fittype != 0:
         raise ValueError(f"Histogram preparation requires fittype 0, got {run.fittype}")
     forward = detector_group(data, run.tokens("forward"))
-    forward_t0, _ = _t0_groups(data, run, forward)
-    t0 = _require_integer_t0(forward_t0)
-    lower, upper = _common_offset_bounds(data, ((forward, forward_t0),))
+    groups, _ = _source_groups(data, run, forward, [], added)
+    forward_t0 = groups[0].t0
+    reference_t0 = forward_t0[0]
+    lower, upper = _reference_channel_bounds(data, reference_t0, groups)
     data_range = [int(value) for value in _numbers(run, "data", default=[])]
     if data_range:
         if len(data_range) < 2:
             raise ValueError("Single-histogram data range needs first and last channel")
-        lower = max(lower, data_range[0] - t0[0])
-        upper = min(upper, data_range[1] - t0[0])
+        lower = max(lower, data_range[0])
+        upper = min(upper, data_range[1])
     else:
         good = _range_from_metadata(data, forward[0])
         if good:
-            lower = max(lower, good[0] - t0[0])
-            upper = min(upper, good[1] - t0[0])
+            lower = max(lower, good[0])
+            upper = min(upper, good[1])
     if upper < lower:
         raise ValueError("Empty histogram range after applying t0 and data range")
-    offsets = np.arange(lower, upper + 1, dtype=int)
-    raw = _aligned_group(data, forward, forward_t0, t0[0] + offsets)
     packing = int(_numbers(run, "packing", default=[1])[0])
-    packed, count = _pack(raw, packing)
+    packed, packed_variance, adjacent_cov = _sum_groups(
+        groups, reference_t0, lower, upper, packing)
 
     fixed_background = _numbers(run, "backgr.fix", default=[])
     if fixed_background:
@@ -303,18 +447,26 @@ def make_histogram(data: HistogramRun, run: RunConfig) -> CountSpectrum:
     else:
         ranges = [int(value) for value in _numbers(run, "background", default=[])]
         background = (
-            _background(data, forward, forward_t0, ranges[0], ranges[1])[0] * packing
+            _background(groups, ranges[0], ranges[1])[0] * packing
             if len(ranges) >= 2 else 0.0
         )
-    time = offsets[:count].reshape(-1, packing).mean(axis=1) * data.channel_width_us
+    time = (lower - reference_t0 + (packing - 1) / 2
+            + np.arange(len(packed)) * packing) * data.channel_width_us
     metadata = {
         **data.metadata,
         "derived": "histogram", "fit_type": 0, "packing": packing,
+        "dead_time_corrected": run.dead_time_enabled,
+        "fractional_bin_alignment": any(
+            _bin_shift(t0 - reference_t0)[1] != 0.0 for group in groups for t0 in group.t0),
         "forward": [data.detectors[index].number for index in forward],
         "t0": forward_t0,
         "background_per_packed_bin": background,
     }
-    return CountSpectrum(time, packed, np.sqrt(np.maximum(packed, 1.0)), metadata)
+    if np.any(adjacent_cov):
+        metadata["adjacent_covariance"] = adjacent_cov
+    if added:
+        metadata["summed_run_count"] = 1 + len(added)
+    return CountSpectrum(time, packed, np.sqrt(np.maximum(packed_variance, 1.0)), metadata)
 
 
 def prepare_run_data(
@@ -322,11 +474,15 @@ def prepare_run_data(
     run: RunConfig,
     *,
     alpha: float = 1.0,
+    beta: float = 1.0,
+    added: Sequence[tuple[AddedRun, HistogramRun]] = (),
 ) -> Spectrum | CountSpectrum:
+    if len(added) != len(run.added_runs):
+        raise ValueError("Load all added run files before processing the sum")
     if run.fittype == 2:
-        return make_asymmetry(data, run, alpha)
+        return make_asymmetry(data, run, alpha, beta=beta, added=added)
     if run.fittype == 0:
-        return make_histogram(data, run)
+        return make_histogram(data, run, added=added)
     raise NotImplementedError(
         f"fittype {run.fittype} is not implemented; supported data fits are 0 and 2")
 

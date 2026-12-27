@@ -1,7 +1,6 @@
 """GUI structure checks that do not require showing a window."""
 import os
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -13,9 +12,10 @@ pytest.importorskip("matplotlib")
 from PyQt5.QtGui import QKeySequence, QTextCursor
 from PyQt5.QtWidgets import QApplication
 
+from pysrfit.core.fit import FitResult
 from pysrfit.gui.main_window import DATA_COLORS, MainWindow
 from pysrfit.io.base import DetectorInfo, HistogramRun, Spectrum
-from pysrfit.models import RunConfig
+from pysrfit.models import FIT_CHI_SQUARE, FIT_POISSON, Parameter, Project, RunConfig
 
 
 @pytest.fixture(scope="module")
@@ -85,15 +85,18 @@ def test_theory_picker_and_correction_area(application):
     assert analysis.fit_type_combo.count() == 2
     assert analysis.fit_type_combo.currentData() == 2
     assert not analysis.processing_rows["alpha"].isHidden()
+    assert analysis.beta_edit.placeholderText() == "blank uses 1"
     assert analysis.processing_rows["norm"].isHidden()
     analysis.fit_type_combo.setCurrentIndex(
         analysis.fit_type_combo.findData(0))
     assert analysis.processing_rows["backward"].isHidden()
     assert analysis.processing_rows["alpha"].isHidden()
+    assert analysis.beta_edit.parentWidget().isHidden()
     assert not analysis.processing_rows["norm"].isHidden()
     assert not analysis.processing_rows["backgr.fit"].isHidden()
     assert not analysis.processing_rows["lifetime"].isHidden()
-    assert analysis.processing_labels["forward"].text() == "Histogram detector(s)"
+    assert analysis.processing_labels["forward"].text() == "Histogram (detector IDs)"
+    assert analysis.data_range_edit.placeholderText() == "first last"
     assert analysis.data_label.isHidden()
     analysis.run_details_check.setChecked(True)
     assert not analysis.data_label.isHidden()
@@ -227,7 +230,7 @@ def test_multiple_runs_have_independent_maps_and_plot_selection(
     window.close()
 
 
-def test_apply_parameters_refreshes_alpha_spectrum(application):
+def test_apply_parameters_refreshes_alpha_and_beta_spectrum(application):
     window = MainWindow()
     analysis = window.current_analysis()
     time = np.arange(50) * 0.01
@@ -245,13 +248,23 @@ def test_apply_parameters_refreshes_alpha_spectrum(application):
         detectors=[DetectorInfo(1, "Forw", 5), DetectorInfo(2, "Back", 5)],
     )
     analysis.session.process_raw_data()
+    assert analysis.data.metadata["beta"] == 1.0
+    beta_index = max(p.index for p in analysis.project.parameters) + 1
+    analysis.project.parameters.append(Parameter(beta_index, "beta", 1.0, 0.0))
     analysis._populate_parameters_only()
+    analysis._refresh_processing_controls()
+    analysis.beta_edit.setText(str(beta_index))
+    analysis._apply_processing_controls()
+    assert run.tokens("beta") == [str(beta_index)]
     alpha_index = int(run.tokens("alpha")[0])
     changed_lines = []
     for line in analysis.parameters_edit.toPlainText().splitlines():
         body = line.split("#", 1)[0].split()
         if body and body[0] == str(alpha_index):
             body[2] = "2"
+            line = " ".join(body)
+        if body and body[0] == str(beta_index):
+            body[2] = "0.8"
             line = " ".join(body)
         changed_lines.append(line)
     analysis.parameters_edit.setPlainText("\n".join(changed_lines))
@@ -260,9 +273,15 @@ def test_apply_parameters_refreshes_alpha_spectrum(application):
 
     assert np.allclose(
         analysis.data.values,
-        (2 * 100 - 80) / (2 * 100 + 80),
+        (2 * 100 - 80) / (2 * 0.8 * 100 + 80),
     )
     assert analysis.data.metadata["alpha"] == 2.0
+    assert analysis.data.metadata["beta"] == 0.8
+    view = analysis.session.prepare_view_data(2)
+    np.testing.assert_allclose(view.values, analysis.data.values[::2])
+    analysis.beta_edit.clear()
+    analysis._apply_processing_controls()
+    assert analysis.data.metadata["beta"] == 1.0
     window.close()
 
 
@@ -292,6 +311,7 @@ def test_switching_to_single_histogram_configures_count_parameters(application):
     assert run.fittype == 0
     assert not run.tokens("backward")
     assert not run.tokens("alpha")
+    assert not run.tokens("beta")
     assert not run.tokens("background")
     assert run.tokens("t0") == ["5"]
     assert run.tokens("data") == ["5", "30"]
@@ -301,6 +321,120 @@ def test_switching_to_single_histogram_configures_count_parameters(application):
     assert analysis.background_fit_edit.text() == run.tokens("backgr.fit")[0]
     assert analysis.data.kind == "histogram"
     window.close()
+
+
+def test_dead_time_button_follows_selected_run_facility(application):
+    window = MainWindow()
+    analysis = window.current_analysis()
+    try:
+        analysis.project.runs = [
+            RunConfig(facility="ISIS"), RunConfig(facility="PSI"),
+            RunConfig(facility="triumf"), RunConfig(facility="J-PARC"),
+        ]
+        # A replacement file can have different facility metadata from its RUN block.
+        analysis.session.state(0).raw_data = HistogramRun(
+            [0, 1], [[1, 1]], {"facility": "PSI"})
+        analysis._refresh_run_selector()
+        analysis._refresh_processing_controls()
+        assert not analysis.dead_time_button.isEnabled()
+        for index, enabled in ((1, False), (2, False), (3, True)):
+            analysis.run_combo.setCurrentIndex(index)
+            assert analysis.dead_time_button.isEnabled() == enabled
+        analysis.session.state(0).raw_data = HistogramRun(
+            [0, 1], [[1, 1]], {"facility": "ISIS"})
+        analysis.run_combo.setCurrentIndex(0)
+        assert analysis.dead_time_button.isEnabled()
+    finally:
+        window.close()
+
+
+def test_dead_time_dialog_applies_and_rejects_invalid_settings(
+        application, tmp_path, monkeypatch):
+    from pysrfit.gui.dead_time_dialog import DeadTimeDialog
+
+    window = MainWindow()
+    analysis = window.current_analysis()
+    run = RunConfig(fittype=0, options={
+        "forward": ["1"], "t0": ["0"], "packing": ["1"],
+    })
+    analysis.project.runs = [run]
+    analysis.session.raw_data = HistogramRun(
+        [0, 0.1, 0.2], [[100, 50, 25]], {"good_frames": 100})
+    analysis.session.process_raw_data()
+    analysis._refresh_processing_controls()
+
+    calibration = tmp_path / "calibration.csv"
+    calibration.write_text("detector,dead_time_us\n1,0.02\n")
+    monkeypatch.setattr(
+        "pysrfit.gui.dead_time_dialog.QFileDialog.getOpenFileName",
+        lambda *_args, **_kwargs: (str(calibration), ""),
+    )
+    errors = []
+    monkeypatch.setattr(analysis, "_error", errors.append)
+
+    def accept_calibration(dialog):
+        assert dialog.frames_edit.placeholderText() == "From data file (100)"
+        dialog.enabled.setChecked(True)
+        dialog._load_table()
+        dialog.accept()
+        return dialog.result()
+
+    monkeypatch.setattr(DeadTimeDialog, "exec_", accept_calibration)
+    analysis.dead_time_button.click()
+    assert not errors
+    assert run.dead_time_enabled
+    assert "(on)" in analysis.dead_time_button.text()
+    assert analysis.data.counts[0] == pytest.approx(125)
+
+    def accept_saturated_calibration(dialog):
+        dialog.frames_edit.setText("1")
+        dialog.accept()
+        return dialog.result()
+
+    monkeypatch.setattr(DeadTimeDialog, "exec_", accept_saturated_calibration)
+    analysis.dead_time_button.click()
+    assert "saturated for detector 1" in errors[-1]
+    assert run.dead_time_good_frames is None
+    assert analysis.data.counts[0] == pytest.approx(125)
+    window.close()
+
+
+def test_fit_method_selection_is_used_and_saved_per_project(application, tmp_path, monkeypatch):
+    pytest.importorskip("iminuit")
+    window = MainWindow()
+    analysis = window.current_analysis()
+    monkeypatch.setattr(analysis, "_error", pytest.fail)
+    try:
+        assert analysis.fit_method_combo.currentData() == FIT_CHI_SQUARE
+        path = tmp_path / "poisson.pysrfit"
+        analysis.project.runs = [RunConfig(fittype=0, options={
+            "forward": ["1"], "t0": ["0"], "packing": ["1"],
+            "norm": ["2"], "lifetime": ["3"], "backgr.fit": ["4"],
+        })]
+        analysis.project.theory = "asymmetry 1"
+        analysis.project.parameters = [
+            Parameter(1, "A", 0.0, 0.0),
+            Parameter(2, "N0", 2.0, 0.1, 0.0),
+            Parameter(3, "tau", 1e15, 0.0),
+            Parameter(4, "background", 0.0, 0.0),
+        ]
+        analysis.project.parameter_text = ""
+        analysis.session.raw_data = HistogramRun([0, 1, 2, 3], [[0, 1, 0, 3]])
+        analysis.session.process_raw_data()
+        analysis._populate()
+        analysis.fit_method_combo.setCurrentIndex(
+            analysis.fit_method_combo.findData(FIT_POISSON))
+        analysis.project.location = path
+        analysis.fit()
+        saved = Project.load(path)
+        assert saved.fit_method == FIT_POISSON
+        assert saved.last_fit.valid
+        assert saved.last_fit.deviance == pytest.approx(6 * np.log(3), abs=1e-4)
+        reopened = window.add_analysis(path=path)
+        assert reopened.fit_method_combo.currentData() == FIT_POISSON
+        assert window.add_analysis().fit_method_combo.currentData() == FIT_CHI_SQUARE
+    finally:
+        window.close()
 
 
 def test_revert_fit_toggles_exact_pre_fit_text_and_latest_result(
@@ -318,7 +452,7 @@ def test_revert_fit_toggles_exact_pre_fit_text_and_latest_result(
 
     def fake_fit(_project, datasets):
         assert datasets
-        return SimpleNamespace(
+        return FitResult(
             valid=True,
             values=fitted_values,
             errors={index: 0.001 * index for index in fitted_values},

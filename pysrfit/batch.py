@@ -86,6 +86,8 @@ def sequential_plan(project: Project, run_numbers: Iterable[int]) -> tuple[
         tuple[SequentialTarget, ...], Path]:
     if len(project.runs) != 1:
         raise ValueError("Sequential fitting requires exactly one run")
+    if project.runs[0].added_runs:
+        raise ValueError("Sequential fitting requires a reference with one data file and no added runs")
     if project.location is None:
         raise ValueError("Save the reference project before starting a sequential fit")
     reference_source = _reference_source(project)
@@ -122,19 +124,6 @@ def sequential_existing_outputs(
     paths = [target.project_path for target in targets]
     paths.append(result_path)
     return [path for path in paths if path.exists()]
-
-
-def _fit_record(result, message: str = "") -> FitRecord:
-    return FitRecord(
-        valid=bool(result.valid),
-        chi2=result.chi2,
-        ndf=result.ndf,
-        values=result.values,
-        errors=result.errors,
-        run_chi2=result.run_chi2,
-        run_points=result.run_points,
-        message=message,
-    )
 
 
 def _format_fitted_parameters(project: Project) -> None:
@@ -194,7 +183,7 @@ def run_sequential_fit(
         try:
             if not target.source_path.is_file():
                 raise FileNotFoundError(f"Data file not found: {target.source_path}")
-            session.attach_data_source(target.source_path)
+            session.attach_data_source(target.source_path, period=run.period)
             if not run.label or run.label == reference_name:
                 run.label = target.source_path.stem
             load = session.ensure_data_loaded(force=True)
@@ -216,10 +205,7 @@ def run_sequential_fit(
                     f"Fitting {target.source_path.name}",
                 )
             result = fit_global(project, [(configured_run, data)])
-            project.last_fit = _fit_record(
-                result,
-                "" if result.valid else "MINUIT did not converge to a valid minimum",
-            )
+            project.last_fit = result.to_record()
             if result.valid:
                 for parameter in project.parameters:
                     parameter.value = result.values[parameter.index]
@@ -261,7 +247,7 @@ def run_sequential_fit(
         except Exception as exc:
             project.runs[0].source = str(target.source_path)
             project.data_override = str(target.source_path)
-            project.last_fit = FitRecord(valid=False, message=str(exc))
+            project.last_fit = FitRecord(valid=False, message=str(exc), fit_method=project.fit_method)
             project.save(target.project_path)
             outcomes.append(SequentialOutcome(target, False, str(exc)))
             if not continue_on_error:

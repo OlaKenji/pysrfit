@@ -43,7 +43,7 @@
   "functions_text": "",
   "runs": [
     {
-      "source": "/Users/olakenjiforslund/OKF/Work/Programming/Python/muon/pysrfit/examples/deltat_tdc_gps_4493.bin",
+      "source": "/Users/olakenjiforslund/OKF/Work/Programming/Python/muon/pysrfit/examples/gps/asymmtry/deltat_tdc_gps_4493.bin",
       "label": "deltat_tdc_gps_4493",
       "plot_enabled": true,
       "instrument": "GPS",
@@ -110,14 +110,20 @@
           ]
         }
       },
-      "user_metadata": {}
+      "user_metadata": {},
+      "dead_time_enabled": false,
+      "dead_time_table_us": {},
+      "dead_time_good_frames": null,
+      "added_runs": [],
+      "period": null,
+      "align_background_to_beam_periods": false
     }
   ],
   "custom_python": "# This code runs only when you click \"Activate code\".\n# You can write your own Python relaxation functions without compilation.\nimport numpy as np\nfrom pysrfit.core.functions import register_function\n\n@register_function(\"stretchedExpo\", 2, \"exp(-(lambda*t)**beta)\", custom=True)\ndef stretched_expo(t, lam, beta):\n    return np.exp(-(lam * np.asarray(t))**beta)\n\n# Then use in THEORY, e.g.:\n#   asymmetry 1\n#   stretchedExpo 2 3\n",
   "source_msr": "",
   "msr_sections": {},
   "spectrum_path": "",
-  "data_override": "/Users/olakenjiforslund/OKF/Work/Programming/Python/muon/pysrfit/examples/deltat_tdc_gps_4493.bin",
+  "data_override": "",
   "display": {
     "t_start": 0.0,
     "t_stop": 8.0,
@@ -162,7 +168,12 @@
     "run_points": [
       1195
     ],
-    "message": ""
+    "message": "",
+    "fit_method": "chi2",
+    "deviance": null,
+    "run_deviance": [],
+    "traces": []
   },
-  "schema_version": 1
+  "schema_version": 1,
+  "fit_method": "chi2"
 }

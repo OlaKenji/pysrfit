@@ -1,0 +1,72 @@
+name: Standalone executables
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: macos-26, target: macos-arm64, extension: dmg}
+          - {runner: windows-2022, target: windows-x64, extension: zip}
+          - {runner: ubuntu-22.04, target: linux-x64, extension: tar.gz}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install Linux Qt libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libxcb-xinerama0
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[triumf,legacy-nexus]" "pyinstaller>=6.22,<7"
+          python -c "import h5py, iminuit, uproot, pyhdf.V; from mudpy import mdata; from PyQt5.QtWidgets import QApplication"
+      - name: Build and verify startup
+        run: python executables/build.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: PySRFit-${{ matrix.target }}
+          path: dist/PySRFit-*-${{ matrix.target }}.${{ matrix.extension }}
+          if-no-files-found: error
+          compression-level: 0
+
+  draft-release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Attach executables to a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          files=(
+            "release-assets/PySRFit-${version}-macos-arm64.dmg"
+            "release-assets/PySRFit-${version}-windows-x64.zip"
+            "release-assets/PySRFit-${version}-linux-x64.tar.gz"
+          )
+          for file in "${files[@]}"; do
+            test -f "$file" || { echo "Missing $file. Check the version in pyproject.toml."; exit 1; }
+          done
+          gh release create "$TAG" "${files[@]}" --draft --verify-tag --generate-notes

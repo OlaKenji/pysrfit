@@ -2,7 +2,7 @@
 
 A modern, interactive GUI application for analysing muon spin rotation, relaxation and resonance (μSR) data. pySRFit is inspired by musrfit and uses a similar parameter and THEORY style.
 
-![Python](https://img.shields.io/badge/python-3.10+-blue.svg)
+![Python](https://img.shields.io/badge/python-3.13+-blue.svg)
 ![PyQt5](https://img.shields.io/badge/PyQt5-5.15+-green.svg)
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 
@@ -10,7 +10,7 @@ A modern, interactive GUI application for analysing muon spin rotation, relaxati
 
 ### Core Capabilities
 - **Multi-beamline support**: Load raw μSR data from PSI, ISIS, J-PARC and TRIUMF.
-- **Fitting engine** uses MINUIT2 via `iminuit` χ² fits, with Poisson likelihood also available for single histograms.
+- **Fitting engine** uses MINUIT2 via `iminuit` χ² fits, with Poisson likelihood also available.
 - **musrfit compatibility** lets you open existing text `.msr` projects and reuse supported THEORY functions, parameters, detector groups and run settings in the familiar musrfit workflow.
 - **Fourier transform**: Display data and fits in the time domain or as Fourier transforms.
 - **Save dataset**: Save complete analyses as `.pysrfit` projects.
@@ -20,6 +20,8 @@ A modern, interactive GUI application for analysing muon spin rotation, relaxati
 ---
 
 ## Installation
+
+Find published standalone downloads under **Assets** on [GitHub Releases](https://github.com/OlaKenji/pysrfit/releases). For python users, the package is also avilable via pip:
 
 ```bash
 python -m pip install pysrfit
@@ -86,14 +88,6 @@ Use **Runs / Data → Sum runs…** to combine repeated measurements into one
 dataset. Select a primary run, then add compatible raw histogram files. Each
 file uses its own time zero unless you enter an override. The detector counts
 are aligned and summed before preparing the fit, using only overlapping bins.
-
-Time zero accepts fractional raw-bin positions, such as `400.25`, in
-**Runs / Data**. Use one value for all selected detectors or enter individual
-values. Forward and backward groups can contain different numbers of detectors.
-For individual values, alternate forward and backward (`F1 B1 F2 B2 …`).
-Differences in fractional offsets are aligned by bin overlap, assuming
-uniform counts within each raw bin. The fit includes correlations between
-neighboring points from shared raw bins. Data and background limits use integer bins.
 
 For PSI and TRIUMF asymmetry runs, **Runs / Data → Align to beam periods**
 optionally shortens each estimated-background window to approximately whole

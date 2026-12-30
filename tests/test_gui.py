@@ -80,7 +80,6 @@ def test_theory_picker_and_correction_area(application):
 
     assert analysis.theory_edit.toPlainText().endswith("TFieldCos 1 2")
     assert not analysis.find_t0_button.isEnabled()
-    assert not analysis.apply_t0_button.isEnabled()
     assert not analysis.reset_corrections_button.isEnabled()
     assert analysis.fit_type_combo.count() == 2
     assert analysis.fit_type_combo.currentData() == 2
@@ -215,19 +214,105 @@ def test_multiple_runs_have_independent_maps_and_plot_selection(
 
     analysis.run_combo.setCurrentIndex(0)
     analysis.mapping_edit.setText("1")
-    analysis._apply_processing_controls()
     analysis.run_combo.setCurrentIndex(1)
     analysis.mapping_edit.setText("2")
-    analysis._apply_processing_controls()
+    analysis.mapping_edit.editingFinished.emit()
     assert analysis.project.runs[0].tokens("map") == ["1"]
     assert analysis.project.runs[1].tokens("map") == ["2"]
 
     analysis.mapping_edit.clear()
-    analysis._apply_processing_controls()
+    analysis.mapping_edit.editingFinished.emit()
     analysis.run_plot_check.setChecked(False)
     analysis.redraw()
     assert len(analysis.canvas.figure.axes) == 1
     window.close()
+
+
+def test_open_msr_loads_each_run_from_its_project_or_data_directory(application, tmp_path):
+    window = MainWindow()
+    data_directory = tmp_path / "Data"
+    data_directory.mkdir()
+    paths = [data_directory / "first.dat", tmp_path / "second.dat", data_directory / "third.dat"]
+    for path in paths:
+        np.savetxt(path, [[0, 0.1, 0.01], [1, 0.15, 0.01], [2, 0.2, 0.01]])
+    conflicting = tmp_path / "first.dat"
+    np.savetxt(conflicting, [[0, 0.3, 0.01], [1, 0.4, 0.01], [2, 0.5, 0.01]])
+    project = tmp_path / "three-runs.msr"
+    project.write_text(
+        "Three runs\nFITPARAMETER\n1 A 0.2 0.01 none\nTHEORY\nasymmetry 1\n"
+        "RUN ./Data/first\nRUN ./Data/second\nRUN third\nPLOT 2\nruns 1 2 3\n"
+    )
+    try:
+        analysis = window.add_analysis(path=project)
+
+        assert analysis.run_combo.count() == 3
+        assert [analysis.session.state(index).source_path
+                for index, _, _ in analysis.session.prepared_runs()] == [
+                    path.resolve() for path in paths]
+        assert len(analysis.canvas.figure.axes[0].get_legend().get_texts()) == 3
+    finally:
+        window.close()
+
+
+@pytest.mark.parametrize("fittype", [2, 0])
+def test_copy_corrections_applies_current_edits_and_shares_run_parameters(
+        application, monkeypatch, fittype):
+    window = MainWindow()
+    analysis = window.current_analysis()
+    monkeypatch.setattr(analysis, "_error", pytest.fail)
+    source = RunConfig(label="Source", fittype=2, options={
+        "forward": ["1"], "backward": ["2"], "t0": ["5"],
+        "background": ["0", "4", "0", "4"], "data": ["5", "34", "5", "34"],
+        "packing": ["1"],
+    })
+    target = RunConfig(label="Target", plot_enabled=False, options={"map": ["1"]})
+    try:
+        analysis.project.runs = [source, target]
+        analysis.project.parameters.extend([
+            Parameter(10, "alpha", 1.1, 0),
+            Parameter(11, "beta", 0.9, 0),
+            Parameter(12, "normalization", 100, 0),
+            Parameter(13, "background", 10, 0),
+            Parameter(14, "lifetime", 2.197019, 0),
+        ])
+        analysis._populate_parameters_only()
+        counts = np.vstack((np.full(50, 110.0), np.full(50, 90.0)))
+        counts[:, :5] = 10
+        raw = HistogramRun(np.arange(50) * 0.01, counts)
+        for index in range(2):
+            analysis.session.state(index).raw_data = raw
+        analysis._refresh_run_selector()
+        analysis._refresh_processing_controls()
+        analysis.fit_type_combo.setCurrentIndex(analysis.fit_type_combo.findData(fittype))
+        analysis.alpha_edit.setText("10")
+        analysis.beta_edit.setText("11")
+        analysis.norm_edit.setText("12")
+        analysis.background_fit_edit.setText("13")
+        analysis.lifetime_edit.setText("14")
+        analysis.mapping_edit.setText("2")
+        analysis.fit_range_edit.setText("0.05 0.20")
+        analysis.packing_spin.setValue(2)
+
+        assert analysis.copy_corrections_button.isEnabled()
+        analysis.copy_corrections_button.click()
+
+        assert target.fittype == source.fittype == fittype
+        assert target.options == {**source.options, "map": ["1"]}
+        assert source.tokens("map") == ["2"]
+        assert target.tokens("fit") == ["0.05", "0.20"]
+        assert target.tokens("packing") == ["2"]
+        assert target.label == "Target"
+        assert not target.plot_enabled
+        assert len(analysis.session.state(1).data.time_us) == 15
+        if fittype == 2:
+            assert target.tokens("alpha") == ["10"]
+            assert target.tokens("beta") == ["11"]
+        else:
+            assert target.tokens("norm") == ["12"]
+            assert target.tokens("backgr.fit") == ["13"]
+            assert target.tokens("lifetime") == ["14"]
+    finally:
+        window.close()
 
 
 def test_apply_parameters_refreshes_alpha_and_beta_spectrum(application):
@@ -254,7 +339,7 @@ def test_apply_parameters_refreshes_alpha_and_beta_spectrum(application):
     analysis._populate_parameters_only()
     analysis._refresh_processing_controls()
     analysis.beta_edit.setText(str(beta_index))
-    analysis._apply_processing_controls()
+    analysis.beta_edit.editingFinished.emit()
     assert run.tokens("beta") == [str(beta_index)]
     alpha_index = int(run.tokens("alpha")[0])
     changed_lines = []
@@ -280,7 +365,7 @@ def test_apply_parameters_refreshes_alpha_and_beta_spectrum(application):
     view = analysis.session.prepare_view_data(2)
     np.testing.assert_allclose(view.values, analysis.data.values[::2])
     analysis.beta_edit.clear()
-    analysis._apply_processing_controls()
+    analysis.beta_edit.editingFinished.emit()
     assert analysis.data.metadata["beta"] == 1.0
     window.close()
 
@@ -311,7 +396,7 @@ def test_switching_to_single_histogram_configures_count_parameters(
     analysis.fit_type_combo.setCurrentIndex(
         analysis.fit_type_combo.findData(0))
 
-    analysis._apply_processing_controls()
+    analysis.fit_type_combo.activated.emit(analysis.fit_type_combo.currentIndex())
 
     assert run.fittype == 0
     assert not run.tokens("backward")
@@ -326,6 +411,44 @@ def test_switching_to_single_histogram_configures_count_parameters(
     assert analysis.background_fit_edit.text() == run.tokens("backgr.fit")[0]
     assert analysis.data.kind == "histogram"
     window.close()
+
+
+def test_background_alignment_updates_effective_raw_bins(application, monkeypatch):
+    window = MainWindow()
+    analysis = window.current_analysis()
+    monkeypatch.setattr(analysis, "_error", pytest.fail)
+    run = RunConfig(fittype=2, options={
+        "forward": ["1"], "backward": ["2"], "t0": ["312"],
+        "background": ["20", "299", "25", "300"],
+        "data": ["312", "351", "312", "351"], "packing": ["1"],
+    })
+    counts = np.full((2, 360), 200.0)
+    counts[:, :310] = 4
+    try:
+        analysis.project.runs = [run]
+        analysis.session.raw_data = HistogramRun(
+            np.arange(360) * 0.000390625, counts, {"facility": "PSI"})
+        analysis.session.process_raw_data()
+        analysis._populate_parameters_only()
+        analysis._refresh_processing_controls()
+        assert analysis.align_background_check.isEnabled()
+        assert not analysis.align_background_check.isChecked()
+        assert not analysis.background_bins_label.text()
+
+        analysis.align_background_check.click()
+        assert run.align_background_to_beam_periods
+        assert analysis.background_edit.text() == "20 299 25 300"
+        expected = "Background bins used  Forward 20–272 · Backward 25–277"
+        assert analysis.background_bins_label.text() == expected
+
+        analysis.packing_spin.setValue(20)
+        assert analysis.background_bins_label.text() == expected
+
+        analysis.align_background_check.click()
+        assert not run.align_background_to_beam_periods
+        assert not analysis.background_bins_label.text()
+    finally:
+        window.close()
 
 
 def test_dead_time_button_follows_selected_run_facility(application):
@@ -430,11 +553,15 @@ def test_fit_method_selection_is_used_and_saved_per_project(application, tmp_pat
         analysis.fit_method_combo.setCurrentIndex(
             analysis.fit_method_combo.findData(FIT_POISSON))
         analysis.project.location = path
+        analysis.fit_range_edit.setText("0.5 3")
         analysis.fit()
         saved = Project.load(path)
         assert saved.fit_method == FIT_POISSON
         assert saved.last_fit.valid
-        assert saved.last_fit.deviance == pytest.approx(6 * np.log(3), abs=1e-4)
+        assert saved.runs[0].tokens("fit") == ["0.5", "3"]
+        assert saved.last_fit.deviance == pytest.approx(
+            2 * (np.log(0.75) + 3 * np.log(2.25)), abs=1e-3)
+        assert len(saved.last_fit.traces[0].time_us) == 3
         reopened = window.add_analysis(path=path)
         assert reopened.fit_method_combo.currentData() == FIT_POISSON
         assert window.add_analysis().fit_method_combo.currentData() == FIT_CHI_SQUARE
@@ -515,6 +642,40 @@ def test_save_uses_current_path_and_save_as_chooses_a_new_path(
     assert (tmp_path / "renamed.pysrfit").is_file()
     assert analysis.project.location == tmp_path / "renamed.pysrfit"
     window.close()
+
+
+def test_run_setting_errors_survive_switching_and_block_save_and_fit(
+        application, demo_spectrum, tmp_path, monkeypatch):
+    window = MainWindow()
+    analysis = window.add_analysis(data_paths=[demo_spectrum, demo_spectrum])
+    errors = []
+    monkeypatch.setattr(analysis, "_error", errors.append)
+    path = tmp_path / "run-settings.pysrfit"
+    analysis.project.location = path
+    try:
+        analysis.run_combo.setCurrentIndex(0)
+        analysis.fit_range_edit.setText("3 1")
+        analysis.run_combo.setCurrentIndex(1)
+        analysis.mapping_edit.setText("2")
+        assert not analysis.save_project()
+        assert "Run 1" in errors[-1] and "Fit range" in errors[-1]
+        assert not path.exists()
+        analysis.fit()
+        assert "Run 1" in errors[-1] and "Fit range" in errors[-1]
+        assert analysis.project.last_fit is None
+
+        analysis.run_combo.setCurrentIndex(0)
+        assert analysis.fit_range_edit.text() == "3 1"
+        assert "Fit range" in analysis.run_settings_error_label.text()
+        analysis.fit_range_edit.setText("1 3")
+        analysis.packing_spin.lineEdit().setText("5")
+        assert analysis.save_project()
+        saved = Project.load(path)
+        assert saved.runs[0].tokens("fit") == ["1", "3"]
+        assert saved.runs[0].tokens("packing") == ["5"]
+        assert saved.runs[1].tokens("map") == ["2"]
+    finally:
+        window.close()
 
 
 def test_fourier_plot_shows_data_markers_and_fit_line(application, demo_spectrum):

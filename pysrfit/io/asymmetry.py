@@ -21,6 +21,28 @@ from ..models import AddedRun, RunConfig
 
 _INTEGER_RANGE = re.compile(r"^(\d+)-(\d+)$")
 
+# Accelerator periods in ns from musrfit's PMusr.h.
+_BEAM_PERIOD_NS = {"psi": 19.75, "triumf": 43.37}
+
+
+def background_beam_period_ns(run: RunConfig, data: HistogramRun | None) -> float | None:
+    facility = (data.metadata.get("facility") if data is not None else None) or run.facility
+    return _BEAM_PERIOD_NS.get(str(facility).strip().casefold())
+
+
+def default_background_alignment(run: RunConfig, data: HistogramRun | None = None) -> bool:
+    return (run.fittype == 2 and not run.tokens("backgr.fix")
+            and background_beam_period_ns(run, data) is not None)
+
+
+def _background_period_ns(run: RunConfig, data: HistogramRun) -> float | None:
+    if not run.align_background_to_beam_periods:
+        return None
+    period = background_beam_period_ns(run, data)
+    if period is None:
+        raise ValueError("Beam-period background alignment requires PSI or TRIUMF data")
+    return period
+
 
 def detector_group(data: HistogramRun, references: Sequence[str | int]) -> list[int]:
     """Resolve musrfit-style detector numbers/ranges or detector names to array indices."""
@@ -256,23 +278,29 @@ def _background(
     groups: list[_DetectorGroup],
     start: int,
     stop: int,
-) -> tuple[float, float]:
+    period_ns: float | None = None,
+) -> tuple[float, float, list[int]]:
     reference = groups[0]
     if not 0 <= start <= stop < reference.data.counts.shape[1]:
         raise ValueError("Background bin range is outside the reference histogram")
-    if len(groups) > 1:
-        # A shifted added run can lack the first or last raw channels of the
-        # primary run. Estimate the background from the common exposure.
+    if len(groups) > 1 or period_ns is not None:
+        # Find the common exposure before rounding the window to beam periods.
         for group in groups:
             for value in group.t0:
                 shift, fraction = _bin_shift(value - reference.t0[0])
                 start = max(start, -shift)
                 stop = min(stop, group.data.counts.shape[1] - 1 - shift - (fraction > 0))
         if stop < start:
-            raise ValueError("No common background bins after aligning added runs")
+            raise ValueError("No common background bins after aligning the histograms")
     size = stop - start + 1
+    if period_ns is not None:
+        bins_per_period = period_ns / (1000.0 * reference.data.channel_width_us)
+        periods = math.floor(size / bins_per_period + 1e-10)
+        if periods:
+            size = max(1, min(size, round(periods * bins_per_period)))
+            stop = start + size - 1
     values, variances, _ = _sum_groups(groups, reference.t0[0], start, stop, size)
-    return float(values[0]) / size, float(variances[0]) / size**2
+    return float(values[0]) / size, float(variances[0]) / size**2, [start, stop]
 
 
 def asymmetry_from_components(
@@ -293,25 +321,28 @@ def asymmetry_from_components(
     forward_variance = np.asarray(components["forward_variance"], dtype=float)
     backward_variance = np.asarray(components["backward_variance"], dtype=float)
     denominator = alpha * beta * forward + backward
-    if np.any(~np.isfinite(denominator)) or np.any(denominator <= 0):
-        raise ValueError(
-            "Nonpositive denominator after background subtraction. "
-            "Try increasing packing or adjusting the data and background ranges."
-        )
-    asymmetry = (alpha * forward - backward) / denominator
+    if not np.all(np.isfinite(denominator)):
+        raise ValueError("Nonfinite asymmetry denominator after background subtraction")
+    nonzero = denominator != 0
+    # musrfit uses A = 0 and uncertainty = 1 for an exactly zero sum.
+    asymmetry = np.divide(
+        alpha * forward - backward, denominator, out=np.zeros_like(denominator), where=nonzero)
     derivative_forward, derivative_backward = _asymmetry_derivatives(
         forward, backward, alpha, beta, denominator)
     variance = (
         derivative_forward**2 * forward_variance
         + derivative_backward**2 * backward_variance
     )
+    variance[~nonzero] = 1.0
     if np.any(~np.isfinite(variance)) or np.any(variance <= 0):
         raise ValueError("Nonpositive asymmetry variance")
     return asymmetry, np.sqrt(variance)
 
 
 def _asymmetry_derivatives(forward, backward, alpha, beta, denominator):
-    factor = alpha * (1.0 + beta) / denominator**2
+    factor = np.divide(
+        alpha * (1.0 + beta), denominator**2,
+        out=np.zeros_like(denominator), where=denominator != 0)
     return factor * backward, -factor * forward
 
 
@@ -366,6 +397,7 @@ def make_asymmetry(
     packed_backward, backward_variance, backward_cov = _sum_groups(
         backward_groups, reference_t0, lower, upper, packing)
 
+    background_bins = {}
     fixed_background = _numbers(run, "backgr.fix", default=[])
     if fixed_background:
         if len(fixed_background) < 2:
@@ -374,10 +406,11 @@ def make_asymmetry(
         variance_forward = variance_backward = 0.0
     else:
         ranges = [int(value) for value in _numbers(run, "background", 4)]
-        background_forward, variance_forward = _background(
-            forward_groups, ranges[0], ranges[1])
-        background_backward, variance_backward = _background(
-            backward_groups, ranges[2], ranges[3])
+        period_ns = _background_period_ns(run, data)
+        background_forward, variance_forward, background_bins["forward"] = _background(
+            forward_groups, ranges[0], ranges[1], period_ns)
+        background_backward, variance_backward, background_bins["backward"] = _background(
+            backward_groups, ranges[2], ranges[3], period_ns)
 
     corrected_forward = packed_forward - packing * background_forward
     corrected_backward = packed_backward - packing * background_backward
@@ -395,6 +428,7 @@ def make_asymmetry(
         "t0": [t0_groups[role][position]
                for role, position in detector_order(len(forward), len(backward))],
         "background": [background_forward, background_backward],
+        "background_bins_used": background_bins,
         "asymmetry_components": {
             "forward": corrected_forward,
             "backward": corrected_backward,
@@ -448,15 +482,17 @@ def make_histogram(
     packed, packed_variance, adjacent_cov = _sum_groups(
         groups, reference_t0, lower, upper, packing)
 
+    background_bins = {}
     fixed_background = _numbers(run, "backgr.fix", default=[])
     if fixed_background:
         background = fixed_background[0] * packing
     else:
         ranges = [int(value) for value in _numbers(run, "background", default=[])]
-        background = (
-            _background(groups, ranges[0], ranges[1])[0] * packing
-            if len(ranges) >= 2 else 0.0
-        )
+        background = 0.0
+        if len(ranges) >= 2:
+            background, _, background_bins["forward"] = _background(
+                groups, ranges[0], ranges[1], _background_period_ns(run, data))
+            background *= packing
     time = (lower - reference_t0 + (packing - 1) / 2
             + np.arange(len(packed)) * packing) * data.channel_width_us
     metadata = {
@@ -468,6 +504,7 @@ def make_histogram(
         "forward": [data.detectors[index].number for index in forward],
         "t0": forward_t0,
         "background_per_packed_bin": background,
+        "background_bins_used": background_bins,
     }
     if np.any(adjacent_cov):
         metadata["adjacent_covariance"] = adjacent_cov

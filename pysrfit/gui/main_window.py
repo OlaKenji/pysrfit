@@ -47,7 +47,9 @@ from ..core.fourier import WINDOWS as FOURIER_WINDOWS
 from ..core.fourier import fourier_transform
 from ..core.theory import evaluate_theory
 from ..core.functions import REGISTRY, CUSTOM_EXAMPLE, activate_user_code
-from ..io.asymmetry import detector_group, detector_order
+from ..io.asymmetry import (
+    background_beam_period_ns, default_background_alignment, detector_group, detector_order,
+)
 from ..io.base import CountSpectrum, HistogramRun, Spectrum
 from ..io.readers.nexus import NexusLoader
 from .batch_dialogs import (
@@ -302,6 +304,7 @@ class AnalysisWorkspace(QWidget):
         super().__init__()
         self.session = AnalysisSession()
         self._run_controls_busy = False
+        self._run_settings_dirty = False
         self._metadata_table_busy = False
         self._fit_parameter_before_text: str | None = None
         self._fit_parameter_result_text: str | None = None
@@ -497,6 +500,7 @@ class AnalysisWorkspace(QWidget):
         label_row = QHBoxLayout()
         label_row.addWidget(QLabel("Run label"))
         self.run_label_edit = QLineEdit()
+        self.run_label_edit.textEdited.connect(self._mark_run_settings_dirty)
         self.run_label_edit.editingFinished.connect(self._run_label_changed)
         label_row.addWidget(self.run_label_edit, 1)
         layout.addLayout(label_row)
@@ -531,9 +535,6 @@ class AnalysisWorkspace(QWidget):
         remove_run = QPushButton("Remove selected run")
         remove_run.clicked.connect(self.remove_selected_run)
         run_buttons.addWidget(remove_run)
-        copy_settings = QPushButton("Copy corrections to all")
-        copy_settings.clicked.connect(self.copy_selected_settings_to_all)
-        run_buttons.addWidget(copy_settings)
         layout.addLayout(run_buttons)
         self.sum_runs_button = QPushButton("Sum runs…")
         self.sum_runs_button.setToolTip("Combine compatible raw data files into the selected run.")
@@ -597,6 +598,7 @@ class AnalysisWorkspace(QWidget):
         self.fit_type_combo.addItem("Forward/backward asymmetry", 2)
         self.fit_type_combo.addItem("Single histogram counts", 0)
         self.fit_type_combo.currentIndexChanged.connect(self._fit_type_changed)
+        self.fit_type_combo.activated.connect(self._finish_run_settings_edit)
         mode_row.addWidget(self.fit_type_combo, 1)
         corrections_layout.addLayout(mode_row)
 
@@ -642,6 +644,7 @@ class AnalysisWorkspace(QWidget):
             "Enter the start and stop times in μs. Leave blank to fit all prepared data.")
         self.processing_rows = {}
         self.processing_labels = {}
+        self.processing_editors = {"beta": self.beta_edit}
         for key, label, editor in (
             ("forward", "Forward (detector IDs)", self.forward_edit),
             ("backward", "Backward (detector IDs)", self.backward_edit),
@@ -664,13 +667,30 @@ class AnalysisWorkspace(QWidget):
             if key == "alpha":
                 row.addWidget(QLabel("Beta (parameter #)"))
                 row.addWidget(self.beta_edit, 1)
+            if key == "background":
+                self.align_background_check = QCheckBox("Align to beam periods")
+                row.addWidget(self.align_background_check)
             corrections_layout.addWidget(row_widget)
             self.processing_rows[key] = row_widget
             self.processing_labels[key] = label_widget
+            self.processing_editors[key] = editor
+            if key == "background":
+                self.background_bins_label = QLabel()
+                self.background_bins_label.setWordWrap(True)
+                self.background_bins_label.hide()
+                corrections_layout.addWidget(self.background_bins_label)
+        for editor in self.processing_editors.values():
+            editor.textChanged.connect(self._mark_run_settings_dirty)
+            editor.editingFinished.connect(self._finish_run_settings_edit)
+        self.align_background_check.toggled.connect(self._mark_run_settings_dirty)
+        self.align_background_check.clicked.connect(self._finish_run_settings_edit)
         packing_row = QHBoxLayout()
         packing_row.addWidget(QLabel("Fit packing (bins per point)"))
         self.packing_spin = QSpinBox()
         self.packing_spin.setRange(1, 100000)
+        self.packing_spin.setKeyboardTracking(False)
+        self.packing_spin.valueChanged.connect(self._mark_run_settings_dirty)
+        self.packing_spin.valueChanged.connect(self._finish_run_settings_edit)
         self.packing_spin.setToolTip(
             "Number of consecutive raw bins combined into one point for the fit.")
         packing_row.addWidget(self.packing_spin)
@@ -682,20 +702,24 @@ class AnalysisWorkspace(QWidget):
 
         correction_buttons = QHBoxLayout()
         self.find_t0_button = QPushButton("Edit ranges visually…")
-        self.apply_t0_button = QPushButton("Apply selected run settings")
+        self.copy_corrections_button = QPushButton("Copy corrections to all")
         self.reset_corrections_button = QPushButton("Reset corrections")
         self.find_t0_button.setEnabled(False)
         self.find_t0_button.setToolTip("Set t0, data and background ranges on the raw histograms")
+        self.copy_corrections_button.setToolTip(
+            "Copy the detector corrections and fit settings to every run. "
+            "Each run keeps its own parameter map.")
         self.find_t0_button.clicked.connect(self.edit_corrections_visually)
-        self.apply_t0_button.clicked.connect(self._apply_processing_controls)
+        self.copy_corrections_button.clicked.connect(self.copy_selected_settings_to_all)
         self.reset_corrections_button.clicked.connect(self._reset_processing_controls)
-        for button in (
-                self.find_t0_button,
-                self.apply_t0_button,
-                self.reset_corrections_button):
+        for button in (self.find_t0_button, self.copy_corrections_button, self.reset_corrections_button):
             button.setMinimumHeight(button.sizeHint().height())
             correction_buttons.addWidget(button)
         corrections_layout.addLayout(correction_buttons)
+        self.run_settings_error_label = QLabel()
+        self.run_settings_error_label.setWordWrap(True)
+        self.run_settings_error_label.hide()
+        corrections_layout.addWidget(self.run_settings_error_label)
         layout.addWidget(corrections)
         layout.addStretch(1)
 
@@ -967,10 +991,13 @@ class AnalysisWorkspace(QWidget):
     def _run_selected(self, index):
         if self._run_controls_busy or index < 0 or index >= len(self.project.runs):
             return
+        changed = self._commit_run_settings()
         self.session.select_run(index)
         self._refresh_processing_controls()
         self._refresh_runs()
         self._refresh_metadata_table()
+        if changed:
+            self.redraw()
 
     def _selected_source_path(self) -> Path | None:
         run = self.session.current_run
@@ -1274,6 +1301,12 @@ class AnalysisWorkspace(QWidget):
         source = self.session.current_run
         if source is None or len(self.project.runs) < 2:
             return
+        try:
+            self._sync_parameters()
+            self._sync_run_settings(selected_only=True)
+        except ValueError as exc:
+            self._error(f"Cannot copy corrections: {exc}")
+            return
         processing_keys = {
             "forward", "backward", "t0", "background", "backgr.fix",
             "backgr.fit", "data", "packing", "alpha", "beta", "norm", "lifetime",
@@ -1284,6 +1317,10 @@ class AnalysisWorkspace(QWidget):
                 continue
             run.fittype = source.fittype
             state = self.session.state(index)
+            run.align_background_to_beam_periods = (
+                source.align_background_to_beam_periods
+                and background_beam_period_ns(run, state.raw_data) is not None
+            )
             if state.raw_data is not None or state.data is None:
                 run.dead_time_enabled = source.dead_time_enabled
                 run.dead_time_table_us = dict(source.dead_time_table_us)
@@ -1292,17 +1329,15 @@ class AnalysisWorkspace(QWidget):
                     run.options[key] = list(source.tokens(key))
                 else:
                     run.options.pop(key, None)
-            if state.raw_data is not None:
-                try:
-                    self.session.process_raw_data(index=index)
-                except Exception as exc:
-                    state.data = None
-                    self._log(f"Run {index + 1} could not be reprocessed: {exc}")
+            self._validate_run_settings(index)
+        self._refresh_processing_controls()
+        self._refresh_run_selector()
         self._refresh_runs()
         self.redraw()
         self._log("Copied detector corrections and fit settings to all runs")
 
     def _fit_type_changed(self, *_):
+        self._mark_run_settings_dirty()
         self._update_fit_type_fields()
 
     def _update_fit_type_fields(self):
@@ -1313,6 +1348,7 @@ class AnalysisWorkspace(QWidget):
             self.processing_rows[key].setVisible(not single_histogram)
         for key in ("norm", "backgr.fit", "lifetime"):
             self.processing_rows[key].setVisible(single_histogram)
+        self.background_bins_label.setVisible(not single_histogram and bool(self.background_bins_label.text()))
         self.processing_labels["forward"].setText(
             "Histogram (detector IDs)" if single_histogram else "Forward (detector IDs)")
         self.data_range_edit.setPlaceholderText(
@@ -1374,6 +1410,24 @@ class AnalysisWorkspace(QWidget):
         self.backward_edit.setText(" ".join(values["backward"]))
         self.t0_edit.setText(" ".join(values["t0"]))
         self.background_edit.setText(" ".join(values["background"]))
+        alignment = run is not None and bool(run.align_background_to_beam_periods)
+        period = background_beam_period_ns(run, self.raw_data) if run is not None else None
+        self.align_background_check.setChecked(alignment)
+        self.align_background_check.setEnabled(
+            alignment or (period is not None and not run.tokens("backgr.fix")))
+        if period is None:
+            help_text = "Beam-period alignment is available for PSI and TRIUMF data."
+        elif run.tokens("backgr.fix"):
+            help_text = "This run uses a fixed background."
+        else:
+            help_text = (
+                f"Shorten each background range to approximately whole {period:g} ns beam periods "
+                "using the raw bin width.")
+        self.align_background_check.setToolTip(help_text)
+        applied_ranges = self.data.metadata.get("background_bins_used", {}) if self.data is not None else {}
+        self.background_bins_label.setText(
+            "Background bins used  " + self._format_background_bins(applied_ranges)
+            if alignment and applied_ranges else "")
         self.data_range_edit.setText(" ".join(values["data"]))
         self.alpha_edit.setText(" ".join(values["alpha"]))
         self.beta_edit.setText(" ".join(values["beta"]))
@@ -1382,7 +1436,8 @@ class AnalysisWorkspace(QWidget):
         self.lifetime_edit.setText(" ".join(values["lifetime"]))
         self.mapping_edit.setText(" ".join(values["map"]))
         self.fit_range_edit.setText(" ".join(values["fit"]))
-        self.packing_spin.setValue(max(1, packing))
+        with QSignalBlocker(self.packing_spin):
+            self.packing_spin.setValue(max(1, packing))
         self._update_fit_type_fields()
         self._run_controls_busy = True
         try:
@@ -1407,13 +1462,17 @@ class AnalysisWorkspace(QWidget):
             status = " (on)" if applied else " (pending)"
         self.dead_time_button.setText(f"Dead-time correction{status}…")
         self.find_t0_button.setEnabled(has_raw_data)
-        self.apply_t0_button.setEnabled(run is not None)
+        self.copy_corrections_button.setEnabled(run is not None and self.session.run_count > 1)
         self.reset_corrections_button.setEnabled(has_raw_data)
         self.sum_runs_button.setEnabled(
             run is not None and (has_raw_data or bool(run.added_runs) or self.data is None))
         summed = f" ({len(run.added_runs)} added)" if run and run.added_runs else ""
         self.sum_runs_button.setText(f"Sum runs{summed}…")
         self._refresh_run_number_controls()
+        self._run_settings_dirty = False
+        error = self.session.state().settings_error if run is not None else ""
+        self.run_settings_error_label.setText(error)
+        self.run_settings_error_label.setVisible(bool(error))
 
     def _default_run_for_raw_data(self, path: Path) -> RunConfig:
         return self.session.default_run_for_raw_data(path)
@@ -1494,6 +1553,7 @@ class AnalysisWorkspace(QWidget):
         if self.raw_data is None:
             return
         try:
+            self._commit_run_settings()
             run = self.session.current_run
             if run is None:
                 return
@@ -1502,82 +1562,134 @@ class AnalysisWorkspace(QWidget):
                 return
             updated = copy.deepcopy(run)
             dialog.apply_to(updated)
-            self._refresh_processing_controls()
             for key, editor in (("t0", self.t0_edit), ("data", self.data_range_edit),
                                 ("background", self.background_edit)):
                 editor.setText(" ".join(updated.tokens(key)))
-            self._apply_processing_controls()
+            self._finish_run_settings_edit()
         except Exception as exc:
             self._error(f"Visual correction editor failed: {exc}")
 
-    def _apply_processing_controls(self):
+    def _mark_run_settings_dirty(self, *_):
+        if not self._run_controls_busy:
+            self._run_settings_dirty = True
+
+    def _finish_run_settings_edit(self, *_):
+        if self._commit_run_settings():
+            self._refresh_runs()
+            self.redraw()
+
+    def _commit_run_settings(self):
         run = self.session.current_run
         if run is None:
-            return
+            return False
+        # A keyboard shortcut can run before the spin box loses focus.
+        packing = self.packing_spin.value()
+        with QSignalBlocker(self.packing_spin):
+            self.packing_spin.interpretText()
+        if not self._run_settings_dirty and packing == self.packing_spin.value():
+            return False
+        index = self.session.selected_run_index
+        self._run_settings_dirty = False
         previous_fit_type = run.fittype
-        previous_options = run.options.copy()
-        try:
-            run.label = self.run_label_edit.text().strip()
-            run.fittype = int(self.fit_type_combo.currentData())
-            entries = {
-                "forward": self._tokens(self.forward_edit.text()),
-                "backward": self._tokens(self.backward_edit.text()),
-                "t0": self._tokens(self.t0_edit.text()),
-                "background": self._tokens(self.background_edit.text()),
-                "data": self._tokens(self.data_range_edit.text()),
-                "alpha": self._tokens(self.alpha_edit.text()),
-                "beta": self._tokens(self.beta_edit.text()),
-                "norm": self._tokens(self.norm_edit.text()),
-                "backgr.fit": self._tokens(self.background_fit_edit.text()),
-                "lifetime": self._tokens(self.lifetime_edit.text()),
-                "map": self._tokens(self.mapping_edit.text()),
-                "fit": self._tokens(self.fit_range_edit.text()),
-                "packing": [str(self.packing_spin.value())],
-            }
-            if run.fittype == 0:
-                entries["backward"] = []
-                entries["alpha"] = []
-                entries["beta"] = []
-                entries["background"] = []
-                run.options.pop("backgr.fix", None)
-                if (previous_fit_type == 2 and self.raw_data is not None
-                        and len(entries["t0"]) > 1
-                        and entries["t0"] == previous_options.get("t0")
-                        and previous_options.get("forward") and previous_options.get("backward")):
-                    old_forward = detector_group(self.raw_data, previous_options["forward"])
-                    old_backward = detector_group(self.raw_data, previous_options["backward"])
-                    new_forward = detector_group(self.raw_data, entries["forward"])
-                    if len(entries["t0"]) == len(old_forward) + len(old_backward):
-                        by_detector = {
-                            (old_forward if role == "forward" else old_backward)[position]: value
-                            for (role, position), value in zip(
-                                detector_order(len(old_forward), len(old_backward)), entries["t0"])
-                        }
-                        if all(detector in by_detector for detector in new_forward):
-                            entries["t0"] = [by_detector[detector] for detector in new_forward]
-                if len(entries["data"]) >= 4:
+        run.label = self.run_label_edit.text().strip()
+        run.fittype = int(self.fit_type_combo.currentData())
+        if run.fittype == 0:
+            run.align_background_to_beam_periods = False
+        elif self.align_background_check.isEnabled():
+            run.align_background_to_beam_periods = self.align_background_check.isChecked()
+        entries = {key: self._tokens(editor.text())
+                   for key, editor in self.processing_editors.items()}
+        entries["packing"] = [str(self.packing_spin.value())]
+        if run.fittype == 0:
+            for key in ("backward", "alpha", "beta", "background"):
+                entries[key] = []
+            if previous_fit_type == 2:
+                # Preserve the individual t0 values of the selected histogram detectors.
+                if (self.raw_data is not None and len(entries["t0"]) > 1
+                        and entries["t0"] == run.tokens("t0")
+                        and run.tokens("forward") and run.tokens("backward")):
+                    try:
+                        old_forward = detector_group(self.raw_data, run.tokens("forward"))
+                        old_backward = detector_group(self.raw_data, run.tokens("backward"))
+                        new_forward = detector_group(self.raw_data, entries["forward"])
+                    except ValueError:
+                        pass  # Keep the draft and let preparation report the detector error.
+                    else:
+                        if len(entries["t0"]) == len(old_forward) + len(old_backward):
+                            by_detector = {
+                                (old_forward if role == "forward" else old_backward)[position]: value
+                                for (role, position), value in zip(
+                                    detector_order(len(old_forward), len(old_backward)), entries["t0"])
+                            }
+                            if all(detector in by_detector for detector in new_forward):
+                                entries["t0"] = [by_detector[detector] for detector in new_forward]
+                if len(entries["data"]) == 4:
                     entries["data"] = entries["data"][:2]
-            else:
-                entries["norm"] = []
-                entries["backgr.fit"] = []
-                entries["lifetime"] = []
-            for key, value in entries.items():
-                if value:
-                    run.options[key] = value
-                else:
-                    run.options.pop(key, None)
-            added_parameters = (
-                self.session.process_raw_data() if self.raw_data is not None else ())
-        except Exception as exc:
-            run.fittype = previous_fit_type
-            run.options = previous_options
-            self._error(f"Detector processing failed: {exc}")
-            return
-        self._report_added_parameters(added_parameters)
-        self._refresh_processing_controls()
-        self._refresh_run_selector()
-        self._refresh_runs()
-        self.redraw()
+                run.options.pop("backgr.fix", None)
+        else:
+            for key in ("norm", "backgr.fit", "lifetime"):
+                entries[key] = []
+        run.options = {key: value for key, value in run.options.items() if key not in entries}
+        run.options.update((key, value) for key, value in entries.items() if value)
+        self._validate_run_settings(index)
+        return True
+
+    def _validate_run_settings(self, index):
+        run = self.project.runs[index]
+        state = self.session.state(index)
+        parameter_numbers = self.project.parameter_values().keys()
+        try:
+            for key, label in (("t0", "Time zero"), ("background", "Background bins"),
+                               ("data", "Data bins"), ("fit", "Fit range"),
+                               ("map", "Parameter map"), ("alpha", "Alpha"), ("beta", "Beta"),
+                               ("norm", "Normalization"), ("backgr.fit", "Fitted background"),
+                               ("lifetime", "Muon lifetime")):
+                tokens = run.tokens(key)
+                if not tokens:
+                    continue
+                try:
+                    numbers = [float(token) for token in tokens]
+                    if not np.all(np.isfinite(numbers)):
+                        raise ValueError
+                except ValueError:
+                    raise ValueError(f"{label} requires finite numbers") from None
+                if key == "fit" and (len(numbers) != 2 or numbers[0] >= numbers[1]):
+                    raise ValueError("Fit range requires increasing start and stop times")
+                if key in {"background", "data"}:
+                    expected = 2 if run.fittype == 0 else 4
+                    if len(numbers) != expected or any(n < 0 or not n.is_integer() for n in numbers):
+                        raise ValueError(f"{label} requires {expected} nonnegative integer bins")
+                if key in {"map", "alpha", "beta", "norm", "backgr.fit", "lifetime"}:
+                    minimum = 0 if key == "map" else 1
+                    if ((key != "map" and len(numbers) != 1)
+                            or any(n < minimum or not n.is_integer() for n in numbers)):
+                        raise ValueError(f"{label} requires fit parameter numbers")
+                    missing = {int(n) for n in numbers if n} - parameter_numbers
+                    if missing:
+                        raise ValueError(f"{label} references missing fit parameter {min(missing)}")
+            if state.raw_data is not None:
+                self._report_added_parameters(self.session.process_raw_data(index=index))
+        except ValueError as exc:
+            label = run.label or Path(run.source).name
+            name = f"Run {index + 1} ({label})" if label else f"Run {index + 1}"
+            state.settings_error = f"{name}: {exc}"
+            if state.raw_data is not None:
+                state.data = None
+        else:
+            state.settings_error = ""
+        if index == self.session.selected_run_index:
+            self._refresh_processing_controls()
+
+    def _sync_run_settings(self, *, selected_only=False):
+        changed = self._commit_run_settings()
+        selected = self.session.selected_run_index
+        indices = [selected] if selected_only and self.project.runs else range(len(self.project.runs))
+        for index in indices:
+            state = self.session.state(index)
+            if state.settings_error and (index != selected or not changed):
+                self._validate_run_settings(index)
+            if state.settings_error:
+                raise ValueError(state.settings_error)
 
     def _reset_processing_controls(self):
         if self.raw_data is None:
@@ -1585,10 +1697,17 @@ class AnalysisWorkspace(QWidget):
         source = Path(self.raw_data.metadata.get("source", "raw-data"))
         default = self._default_run_for_raw_data(source)
         default.added_runs = self.session.current_run.added_runs
+        default.align_background_to_beam_periods = default_background_alignment(default, self.raw_data)
         self.project.runs[self.session.selected_run_index] = default
         self.session.state().data = None
         self._refresh_processing_controls()
-        self._apply_processing_controls()
+        self._validate_run_settings(self.session.selected_run_index)
+        self._refresh_runs()
+        self.redraw()
+
+    @staticmethod
+    def _format_background_bins(ranges):
+        return " · ".join(f"{role.title()} {start}–{stop}" for role, (start, stop) in ranges.items())
 
     def _refresh_runs(self):
         lines = []
@@ -1604,6 +1723,11 @@ class AnalysisWorkspace(QWidget):
                 lines.append(f"  Summed: {added.source} (t0: {t0})")
             lines.append(f"  fittype={run.fittype}; forward={run.tokens('forward')}; backward={run.tokens('backward')}")
             lines.append(f"  t0={run.tokens('t0')}; background={run.tokens('background')}; data={run.tokens('data')}")
+            state = self.session.state(n - 1)
+            if run.align_background_to_beam_periods and state.data is not None:
+                ranges = state.data.metadata.get("background_bins_used", {})
+                if ranges:
+                    lines.append("  Background bins used  " + self._format_background_bins(ranges))
             if run.fittype == 0:
                 lines.append(
                     f"  norm={run.tokens('norm')}; backgr.fit={run.tokens('backgr.fit')}; "
@@ -1774,6 +1898,17 @@ class AnalysisWorkspace(QWidget):
             self._log(f"Opened {path.name}: {len(project.parameters)} parameters, {len(project.runs)} run(s)")
             self._try_auto_data()
             self.redraw()
+            if path.suffix.lower() == ".msr":
+                missing = [
+                    index + 1 for index in range(len(project.runs))
+                    if (source := self.session.state(index).source_path) is not None
+                    and not source.is_file()
+                ]
+                if missing:
+                    runs = ", ".join(str(index) for index in missing)
+                    self._log(
+                        f"Data files could not be located for RUN {runs}. Select the corresponding "
+                        "entry in Runs / Data and use File → Change data source.")
             self.title_changed.emit()
         except Exception as exc:
             self._error(f"Cannot open {path}: {exc}")
@@ -1834,6 +1969,7 @@ class AnalysisWorkspace(QWidget):
         return f" · P{run.period}" + (f" ({label})" if label else "")
 
     def _attach_data_source(self, path, *, persist=True, new_run=False, period=None):
+        self._commit_run_settings()
         source = self.session.attach_data_source(
             path, persist=persist, new_run=new_run, period=period)
         self._log(f"Data source: {source.name} (loads on demand)")
@@ -1944,6 +2080,7 @@ class AnalysisWorkspace(QWidget):
         """Save in place, asking for a native path only when none exists yet."""
         try:
             self._sync()
+            self._sync_run_settings()
         except Exception as exc:
             self._error(f"Cannot save: {exc}")
             return False
@@ -1957,6 +2094,7 @@ class AnalysisWorkspace(QWidget):
         if not already_synced:
             try:
                 self._sync()
+                self._sync_run_settings()
             except Exception as exc:
                 self._error(f"Cannot save: {exc}")
                 return False
@@ -1997,6 +2135,7 @@ class AnalysisWorkspace(QWidget):
             return
         try:
             self._sync()
+            self._commit_run_settings()
             if self.project.display["t_stop"] <= self.project.display["t_start"]:
                 raise ValueError("Plot time max must exceed min")
             if (not self.project.display.get("y_auto", True)
@@ -2261,6 +2400,7 @@ class AnalysisWorkspace(QWidget):
             return
         try:
             self._sync()
+            self._sync_run_settings()
             if len(self.project.runs) != 1:
                 raise ValueError("Sequential fitting requires exactly one run")
             if self.project.runs[0].added_runs:
@@ -2401,6 +2541,7 @@ class AnalysisWorkspace(QWidget):
     def fit(self, *_):
         try:
             self._sync()
+            self._sync_run_settings()
             self._ensure_all_data_loaded(strict=True)
         except Exception as exc:
             self._error(f"Cannot start fit: {exc}")

@@ -71,6 +71,7 @@ class RunConfig:
     dead_time_good_frames: int | None = None
     added_runs: list[AddedRun] = field(default_factory=list)
     period: int | None = None
+    align_background_to_beam_periods: bool | None = None  # Resolve the default when raw data loads.
 
     def tokens(self, key: str) -> list[str]:
         return self.options.get(key.lower(), [])
@@ -177,7 +178,7 @@ class Project:
         }
         allowed["parameters"] = [Parameter(**p) for p in obj.get("parameters", [])]
         allowed["runs"] = [
-            RunConfig(**{**run, "added_runs": [
+            RunConfig(**{"align_background_to_beam_periods": False, **run, "added_runs": [
                 AddedRun(**added) for added in run.get("added_runs", [])]})
             for run in obj.get("runs", [])
         ]

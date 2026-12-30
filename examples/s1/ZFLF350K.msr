@@ -1,0 +1,97 @@
+Na0p7CoO2_cycled ZF T= 348.51606(   0.08899)  phi10mm
+###############################################################
+FITPARAMETER
+#      Nr. Name        Value     Step      Pos_Error  Boundaries
+        1 alpha       0.71539   0           none        0       2       
+
+        2 asyKT       0.0410    0.0037      none        0       0.33    
+        3 lamKT       0         0           none        0       2       
+        4 delKT       0.183     0.012       none        0       1000    
+        5 hopKT       0.375     0.049       none        0       2       
+ 
+        6 asyBG       0.1868    0.0038      none        0       0.33    
+        7 lamBG       0         0           none        0       2       
+    
+        8 field0G     0         0           none        0       2       
+        9 field5G     5         0           none        0       2       
+       10 field10G    10        0           none        0       2       
+
+       11 alpha5G     0.71503   0.00052     none        0       2       
+       12 alpha10G    0.71506   0.00058     none        0       2       
+
+###############################################################
+THEORY
+asymmetry      2
+simplExpo      3          (rate)
+dynGssKTLF  fun1     4     5    (frequency damping hopping-rate)
++
+asymmetry      6
+simplExpo      7          (rate)
+
+
+###############################################################
+FUNCTIONS
+fun1 = map1 * gamma_mu
+###############################################################
+RUN 120087 S1 J-PARC PSI-BIN   (name beamline institute data-file-format)
+fittype         2         (asymmetry fit)
+alpha           1
+map             8    0    0    0    0    0    0    0    0    0
+backward        2 
+forward         1 
+background      5000    7500    5000    7500       # estimated bkg: 0.1471 / 0.0880
+data            1025    4875    1024    4875    
+t0              1015.0  1014.0  
+fit             0.3     18     
+packing         1
+
+RUN 120088 S1 J-PARC PSI-BIN   (name beamline institute data-file-format)
+fittype         2         (asymmetry fit)
+alpha           11
+map             9    0    0    0    0    0    0    0    0    0
+backward        2 
+forward         1 
+background      5000    7500    5000    7500       # estimated bkg: 0.0988 / 0.0740
+data            1025    4875    1024    4875    
+t0              1015.0  1014.0  
+fit             0.3     18     
+packing         1
+
+RUN 120089 S1 J-PARC PSI-BIN   (name beamline institute data-file-format)
+fittype         2         (asymmetry fit)
+alpha           12
+map            10    0    0    0    0    0    0    0    0    0
+backward        2 
+forward         1 
+background      5000    7500    5000    7500       # estimated bkg: 0.0988 / 0.0776
+data            1025    4875    1024    4875    
+t0              1015.0  1014.0  
+fit             0.3     18     
+packing         1
+###############################################################
+COMMANDS
+MINIMIZE
+#MINOS
+HESSE
+SAVE
+
+###############################################################
+FOURIER
+units            MHz    # units either 'Gauss', 'Tesla', 'MHz', or 'Mc/s'
+fourier_power    8
+apodization      MEDIUM  # NONE, WEAK, MEDIUM, STRONG
+plot             POWER   # REAL, IMAG, REAL_AND_IMAG, POWER, PHASE, PHASE_OPT_REAL
+phase            -30
+#range_for_phase_correction 30.0 50.0
+range            10    150
+
+###############################################################
+PLOT 2   (asymmetry plot)
+runs     1   2   3   
+range    0   18   0.16   0.25
+#use_fit_ranges
+view_packing 50
+
+###############################################################
+STATISTIC --- 2026-12-29 12:54:19
+  chisq = 7038.0, NDF = 6630, chisq/NDF = 1.061535

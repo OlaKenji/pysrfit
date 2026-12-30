@@ -1,0 +1,119 @@
+MAPbCl3_T=50.0_F=0
+MAPbBr3 T=120 F=0
+###############################################################
+#excluding outer detector
+#darkmode
+FITPARAMETER
+#      Nr. Name        Value     Step      Pos_Error  Boundaries
+        1 alpha       1.2633    0           none        0       2       
+   
+        2 asyKT       0.0519    0.0013      none        0       0.33    
+        3 lamKT       0         0           none        0       1000    
+        4 delKT       0.2003    0.0047      none        0       1000    
+        5 hopKT       0.032     0.013       none        0       1000    
+   
+        6 asyAG       0.0728    0.0010      none        0       0.2     
+        7 lamAG       0         0           none        0       1000    
+
+        8 Field0G     0         0           none        0       0.33    
+        9 Field5G     5.806     0           none        0       1000    
+       10 Field10G    10        0           none        0       0.33    
+
+       11 alpha5G     1.25993   0.00086     none        0       2       
+       12 alpha10G    1.2647    0           none        0       2       
+   
+       13 Field20G    20        0           none        0       0.33    
+       14 alpha20G    1.2543    0.0010      none        0       2       
+
+
+       15 asyKT2      0         0           none        0       0.33    
+       16 lamKT2      0         0           none        0       1000    
+       17 delKT2      0         0           none        0       1000    
+       18 hopKT2      0         0           none        0       1000    
+
+
+       19 asyF        0.00628   0.00080     none        0       0.2     
+       20 lamF        1.04      0.26        none        0       1000    
+
+###############################################################
+THEORY
+asymmetry      2
+simplExpo      3          (rate)
+dynGssKTLF  fun1     4     5    (frequency damping hopping-rate)
++
+asymmetry      6
+simplExpo      7          (rate)
++
+asymmetry     15
+simplExpo     16          (rate)
+dynGssKTLF  fun1    17    18    (frequency damping hopping-rate)
++
+asymmetry     19
+simplExpo     20          (rate)
+###############################################################
+FUNCTIONS
+fun1 = map1 * gamma_mu
+###############################################################a
+RUN ./Data/EMU00114261.nxs EMU ISIS NEXUS   (name beamline institute data-file-format)
+fittype         2         (asymmetry fit)
+alpha           1
+map             8    0    0    0    0    0    0    0    0    0
+forward         97 98 100 101 103 104 106 107 109 110 112 113 115 116 118 119 121 122 124 125 127 128 130 131 133 134 136 137 139 140 142 143 
+backward        145 146 148 149 151 152 154 155 157 158 160 161 163 164 166 167 169 170 172 173 175 176 178 179 181 182 184 185 187 188 190 191 
+background      1801    1990    1801    1990       # estimated bkg: 0.6105 / 0.7000
+data            23      1800    23      1800    
+t0              14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    
+fit             0.03    18     
+packing         1
+
+RUN ./Data/EMU00114262.nxs EMU ISIS NEXUS   (name beamline institute data-file-format)
+fittype         2         (asymmetry fit)
+alpha           11
+map             9    0    0    0    0    0    0    0    0    0
+forward         97 98 100 101 103 104 106 107 109 110 112 113 115 116 118 119 121 122 124 125 127 128 130 131 133 134 136 137 139 140 142 143 
+backward        145 146 148 149 151 152 154 155 157 158 160 161 163 164 166 167 169 170 172 173 175 176 178 179 181 182 184 185 187 188 190 191 
+background      1801    1990    1801    1990       # estimated bkg: 0.3000 / 0.3474
+data            23      1800    23      1800    
+t0              14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    
+fit             0.03    18     
+packing         1
+
+RUN ./Data/EMU00114263.nxs EMU ISIS NEXUS   (name beamline institute data-file-format)
+fittype         2         (asymmetry fit)
+alpha           14
+map            13    0    0    0    0    0    0    0    0    0
+forward         97 98 100 101 103 104 106 107 109 110 112 113 115 116 118 119 121 122 124 125 127 128 130 131 133 134 136 137 139 140 142 143 
+backward        145 146 148 149 151 152 154 155 157 158 160 161 163 164 166 167 169 170 172 173 175 176 178 179 181 182 184 185 187 188 190 191 
+background      1801    1990    1801    1990       # estimated bkg: 0.3158 / 0.3895
+data            23      1800    23      1800    
+t0              14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    14.0    
+fit             0.03    18     
+packing         1
+
+###############################################################a
+COMMANDS
+MINIMIZE
+#MINOS
+HESSE
+SAVE
+
+###############################################################
+FOURIER
+units            MHz    # units either 'Gauss', 'Tesla', 'MHz', or 'Mc/s'
+fourier_power    8
+apodization      MEDIUM  # NONE, WEAK, MEDIUM, STRONG
+plot             POWER   # REAL, IMAG, REAL_AND_IMAG, POWER, PHASE, PHASE_OPT_REAL
+phase            -30
+#range_for_phase_correction 30.0 50.0
+range            10    150
+
+###############################################################
+PLOT 2   (asymmetry plot)
+runs     1   2   3   
+range    0   18   0   0.2
+#use_fit_ranges
+view_packing 15
+
+###############################################################
+STATISTIC --- 2021-06-16 09:51:00
+  chisq = 3590.7, NDF = 3343, chisq/NDF = 1.074095

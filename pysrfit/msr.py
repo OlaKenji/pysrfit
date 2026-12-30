@@ -2,6 +2,7 @@
 from __future__ import annotations
 from pathlib import Path
 import re
+from .io.asymmetry import default_background_alignment
 from .models import FIT_CHI_SQUARE, FIT_POISSON, AddedRun, Parameter, Project, RunConfig
 from .parameters import format_parameter_text
 
@@ -99,6 +100,8 @@ def parse_msr(text: str, *, source: str | Path | None = None) -> Project:
             if key == "fittype" and len(bits) > 1:
                 current.fittype = int(bits[1])
     for run, mode in zip(runs, run_dead_time_modes):
+        if run.facility:
+            run.align_background_to_beam_periods = default_background_alignment(run)
         # A GLOBAL file directive applies to each RUN in musrfit.
         run.dead_time_enabled = "file" in (global_dead_time, mode)
         if not run.dead_time_enabled and "estimate" in (global_dead_time, mode):

@@ -8,7 +8,9 @@ from typing import Callable, Union
 
 import numpy as np
 
-from .io.asymmetry import asymmetry_from_components, detector_order, prepare_run_data
+from .io.asymmetry import (
+    asymmetry_from_components, default_background_alignment, detector_order, prepare_run_data,
+)
 from .io.base import CountSpectrum, HistogramRun, Spectrum
 from .io.loaders import load_data
 from .models import AddedRun, DEFAULT_PACKING, Parameter, Project, RunConfig, demo_project
@@ -76,6 +78,7 @@ class RunDataState:
     added_data: dict[Path, tuple[SourceSignature, HistogramRun]] = field(default_factory=dict)
     added_signature: tuple[tuple[SourceSignature, tuple[str, ...]], ...] | None = None
     loading: bool = False
+    settings_error: str = ""
 
     def clear_arrays(self) -> None:
         self.data = None
@@ -88,7 +91,8 @@ class RunDataState:
 class AnalysisSession:
     """Own a project and independent runtime caches for all of its runs."""
 
-    DATA_SUFFIXES = (".bin", ".BIN", ".mdu", ".nxs", ".h5", ".root", ".dat")
+    DATA_SUFFIXES = (".bin", ".BIN", ".mdu", ".nxs", ".nexus", ".h5", ".hdf5",
+                     ".root", ".mud", ".dat")
 
     def __init__(
         self,
@@ -238,12 +242,23 @@ class AnalysisSession:
 
     def _resolve_data_reference(self, reference: str) -> Path:
         base = self.project.resolve(reference)
-        if base.is_file():
-            return base
-        for suffix in self.DATA_SUFFIXES:
-            candidate = Path(str(base) + suffix)
+        candidates = [base]
+        relative = Path(reference)
+        if self.project.source_msr and self.project.location is not None and not relative.is_absolute():
+            # musrfit projects commonly ship their histograms beside the project
+            # or in a Data directory, even when the RUN names use the other layout.
+            directory = self.project.location.parent
+            if len(relative.parts) == 1:
+                candidates.extend(directory / name / relative for name in ("Data", "data"))
+            elif len(relative.parts) == 2 and relative.parts[0].casefold() == "data":
+                candidates.append(directory / relative.name)
+        for candidate in candidates:
             if candidate.is_file():
-                return candidate
+                return candidate.resolve()
+            for suffix in self.DATA_SUFFIXES:
+                with_suffix = Path(str(candidate) + suffix)
+                if with_suffix.is_file():
+                    return with_suffix.resolve()
         return base
 
     def _added_run_sources(self, added_runs: list[AddedRun], primary: Path) -> list[AddedSource]:
@@ -383,6 +398,8 @@ class AnalysisSession:
         run = self.project.runs[index]
         if isinstance(loaded, Spectrum):
             state.data, state.raw_data = loaded, None
+            if run.align_background_to_beam_periods is None:
+                run.align_background_to_beam_periods = False
             run.file_metadata = persistent_file_metadata(loaded.metadata)
             if not run.format_hint:
                 run.format_hint = str(loaded.metadata.get("reader", "spectrum"))
@@ -398,9 +415,11 @@ class AnalysisSession:
         if not run.tokens("forward") and not run.tokens("backward"):
             default = self.default_run_for_raw_data(
                 state.source_path or run.source, index=index)
+            default.options.update(run.options)
             default.dead_time_enabled = run.dead_time_enabled
             default.dead_time_table_us = dict(run.dead_time_table_us)
             default.dead_time_good_frames = run.dead_time_good_frames
+            default.align_background_to_beam_periods = run.align_background_to_beam_periods
             default.added_runs = run.added_runs
             self.project.runs[index] = run = default
         else:
@@ -410,6 +429,8 @@ class AnalysisSession:
             run.format_hint = run.format_hint or str(
                 loaded.metadata.get("format", loaded.metadata.get("reader", "")))
             run.file_metadata = persistent_file_metadata(loaded.metadata)
+        if run.align_background_to_beam_periods is None:
+            run.align_background_to_beam_periods = default_background_alignment(run, loaded)
         if added_error:
             return added_error, ()
         try:

@@ -1,0 +1,67 @@
+LaSrNiReO6 - wTF - T=275K
+###############################################################
+FITPARAMETER
+#      Nr. Name        Value     Step      Pos_Error  Boundaries
+        1 alpha       1.517     0.013       none        0       none    
+        
+        2 asy         0.22721   0.00064     none        0       0.4     
+        3 lam         0.0077    0.0010      none        0       100     
+        4 pha         -10.58    0.18        none        -180    180     
+        5 fre         46.572    0.013       none        0       200     
+
+        6 asyS        0.0144    0.0043      none        0       0.4     
+        7 lamS        0.048     0.022       none        0       100     
+
+###############################################################
+THEORY
+asymmetry      2
+simplExpo      3          (rate)
+TFieldCos      4  fun1       (phase frequency)
++
+asymmetry      6
+simplExpo      7          (rate)
+
+###############################################################
+FUNCTIONS
+fun1 = par5 * gamma_mu
+
+###############################################################
+RUN 025757 M20D TRIUMF MUD   (name beamline institute data-file-format)
+fittype         2         (asymmetry fit)
+alpha           1
+map             0    0    0    0    0    0    0    0    0    0
+forward         1 
+backward        2 
+background      150     550     150     550        # estimated bkg: 4.5030 / 3.5030
+data            635     26368   635     26368   
+t0              616.0   616.0   
+fit             0.00628 10     
+packing         1
+
+##############################################################
+COMMANDS
+MINIMIZE
+HESSE
+#MINOS
+SAVE
+
+###############################################################
+FOURIER
+units            MHz    # units either 'Gauss', 'Tesla', 'MHz', or 'Mc/s'
+fourier_power    12
+apodization      STRONG  # NONE, WEAK, MEDIUM, STRONG
+plot             POWER   # REAL, IMAG, REAL_AND_IMAG, POWER, PHASE, PHASE_OPT_REAL
+phase            0
+range_for_phase_correction  30    50
+range            0    150
+
+###############################################################
+PLOT 2   (asymmetry plot)
+runs     1   
+range    0.00628   8   -0.3   0.3
+#use_fit_ranges  
+ view_packing 100
+
+###############################################################
+STATISTIC --- 2026-12-29 13:34:07
+  chisq = 26819.3, NDF = 25574, chisq/NDF = 1.048693

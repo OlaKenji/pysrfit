@@ -100,12 +100,10 @@ def test_histogram_asymmetry_and_alignment():
     run = RunConfig(options={"forward": ["3"], "backward": ["4"],
                              "t0": ["10", "12"], "background": ["0", "5", "0", "5"],
                              "data": ["14", "30", "16", "32"], "packing": ["2"]})
-    # Here all counts are constant; background subtraction is zero, invalid.
-    with pytest.raises(
-        ValueError,
-        match="Try increasing packing or adjusting the data and background ranges",
-    ):
-        make_asymmetry(data, run)
+    # Constant histograms subtract to zero and receive the musrfit fallback.
+    zero = make_asymmetry(data, run)
+    np.testing.assert_array_equal(zero.asymmetry, np.zeros(8))
+    np.testing.assert_array_equal(zero.error, np.ones(8))
     counts[2, :6] = 10
     counts[3, :6] = 10
     s = make_asymmetry(HistogramRun(t, counts), run)
@@ -117,6 +115,21 @@ def test_histogram_asymmetry_and_alignment():
     assert np.all(changed_error > 0)
     assert not np.allclose(changed, s.asymmetry)
     assert np.all(changed > s.asymmetry)
+
+
+def test_asymmetry_keeps_negative_and_zero_denominators_in_prepared_data():
+    raw = HistogramRun(np.arange(5) * 0.01, [[10, 10, 8, 8, 14], [10, 10, 9, 12, 12]])
+    run = RunConfig(options={
+        "forward": ["1"], "backward": ["2"], "t0": ["2"],
+        "background": ["0", "1", "0", "1"], "data": ["2", "4", "2", "4"],
+    })
+
+    spectrum = make_asymmetry(raw, run)
+
+    np.testing.assert_allclose(spectrum.time_us, [0.0, 0.01, 0.02])
+    np.testing.assert_allclose(spectrum.asymmetry, [1 / 3, 0, 1 / 3])
+    # The first bin has corrected counts (-2, -1) and counting variances (13, 14).
+    np.testing.assert_allclose(spectrum.error[:2], [2 * np.sqrt(13 + 4 * 14) / 9, 1])
 
 
 def test_detector_groups_align_each_histogram_by_its_t0():

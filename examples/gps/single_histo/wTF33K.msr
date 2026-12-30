@@ -1,0 +1,78 @@
+wTF = 50G, T = 30K                                            
+###############################################################                                          
+FITPARAMETER
+# No Name         Value     Step       Pos_Error  Boundaries
+        1 N0_F        466.08    0.30        none        0       none    
+        2 Background_F 18.215    0.058       none        0       none    
+        3 Asymmetry_F 0.2019    0.0010      none        0       0.33    
+        4 Lambda_TF1  0.1454    0.0065      none        0       400     
+        5 Phase_F     37.35     0.26        none        0       180     
+        6 Freq_TF1    0.67977   0.00091     none        0       200     
+        7 N0_B        448.19    0.29        none        0       none    
+        8 Background_B 11.411    0.053       none        0       none    
+
+        9 beta        1.0087    0.0045      none        0       2       
+
+       10 Phase_B     -140.99   0.26        none        -180    0       
+       11 One         1         0           none        
+       12 Asymmetry_TF2 0.00728   0           none        
+       13 Lambda_TF2  0.82      0.25        none        0       400     
+       14 Freq_TF2    1.063     0.031       none        0       200     
+       15 Lambda_TF3  0.125     0.014       none        0       400     
+       16 Freq_TF3    0.7180    0.0025      none        0       200     
+###############################################################
+THEORY
+asymmetry   fun1
+simplExpo      4          (rate)
+TFieldCos   map2     6       (phase frequency)
++
+asymmetry   fun2
+simplExpo     13          (rate)
+TFieldCos   map2    14       (phase frequency)
++
+asymmetry   fun3
+simplExpo     15          (rate)
+TFieldCos   map2    16       (phase frequency)
+###############################################################
+FUNCTIONS
+fun1 = par3 * map1
+fun2 = par12 * map1
+fun3 = par3 * map1 * 0.36
+###############################################################
+RUN deltat_tdc_gps_2637 PIE1 PSI PSI-BIN   (name beamline institute data-file-format)
+fittype         0         (single histogram fit)
+norm            1
+backgr.fit      2
+forward         3 
+map            11    5    0    0    0    0    0    0    0    0
+t0              401.0   
+data            405     20479   
+fit             0.003   8      
+packing         1
+###############################################################
+RUN deltat_tdc_gps_2637 PIE1 PSI PSI-BIN   (name beamline institute data-file-format)
+fittype         0         (single histogram fit)
+norm            7
+backgr.fit      8
+forward         4 
+map             9   10    0    0    0    0    0    0    0    0
+t0              403.0   
+data            406     20479   
+fit             0.003   8      
+packing         1
+###############################################################
+COMMANDS
+MAX_LIKELIHOOD
+SCALE_N0_BKG FALSE
+MINIMIZE
+HESSE
+SAVE
+###############################################################
+PLOT 0   (single histo plot)
+runs     1   2   
+range    0.002   8
+view_packing 200
+
+###############################################################
+STATISTIC --- 2026-12-29 19:28:51
+  maxLH = 40354.5, NDF = 40124, maxLH/NDF = 1.005745

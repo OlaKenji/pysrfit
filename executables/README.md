@@ -16,6 +16,7 @@ readers. The macOS build has an ad hoc signature and the Windows build is unsign
 ## For maintainers
 
 Run **Standalone executables** from the repository’s **Actions** tab to build
-and download test artifacts. Pushing a new `v` tag that matches the version in
+and download test artifacts. Select a platform to test its build on its own.
+Pushing a new `v` tag that matches the version in
 `pyproject.toml` builds all three packages and puts them on a
 draft release for review before publication.
